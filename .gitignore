@@ -1,0 +1,14 @@
+node_modules/
+build/
+dist/
+coverage/
+.netlify/
+.wrangler/
+.DS_Store
+*.log
+*.zip
+.env
+.env.*
+!.env.example
+firebase-applet-config.json
+data/

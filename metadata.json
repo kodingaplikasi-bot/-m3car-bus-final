@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix M3CAR BUS",
+  "description": "Aplikasi pemesanan kursi bus eksekutif 3D interaktif M3CAR BUS rute Labuan–Kalideres dengan tampilan kabin 360 derajat, tiket QR unik, serta sinkronisasi dashboard penumpang dan kondektur.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

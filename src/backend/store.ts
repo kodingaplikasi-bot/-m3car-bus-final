@@ -1,0 +1,1089 @@
+import {
+  BUS_BRAND,
+  CENTRAL_ADMIN_EMAIL,
+  DEFAULT_BOSSES,
+  DEFAULT_BUSES,
+  DEFAULT_DRIVERS,
+  DEFAULT_GENERAL_SETTINGS,
+  DEFAULT_PAYMENT_QR,
+  DEFAULT_PRICING,
+  DEFAULT_ROUTE_ID,
+  DEFAULT_ROUTES,
+  DEFAULT_SCHEDULES,
+  TICKET_PRICE,
+} from '../constants/busConfig.ts';
+import type {
+  AuditLogEntry,
+  BackupSnapshotMeta,
+  BookingRecord,
+  BossAccount,
+  BossTopupRecord,
+  BusUnit,
+  DriverMember,
+  GeneralSettings,
+  PaymentQrConfig,
+  PricingSettings,
+  RouteDefinition,
+  SeatBlockRule,
+  WalletTransactionRecord,
+} from '../types/bus.ts';
+import {
+  type AppEnv,
+  getFirebaseDatabaseId,
+  getFirebaseProjectId,
+} from './env.ts';
+import { getGoogleAccessToken, randomHex } from './webCrypto.ts';
+
+export interface StoreData {
+  bookings: BookingRecord[];
+  routes: RouteDefinition[];
+  buses: BusUnit[];
+  pricing: PricingSettings;
+  bosses: BossAccount[];
+  drivers: DriverMember[];
+  bossTopups: BossTopupRecord[];
+  walletTransactions: WalletTransactionRecord[];
+  paymentQrHistory: PaymentQrConfig[];
+  generalSettings: GeneralSettings;
+  seatBlocks: SeatBlockRule[];
+  auditLogs: AuditLogEntry[];
+  backups: BackupSnapshotMeta[];
+}
+
+export interface SyncBroadcastMeta {
+  eventType?: string;
+  routeId?: string;
+  date?: string;
+  departureTime?: string;
+}
+
+export interface SeatLockAcquireParams {
+  routeId: string;
+  date: string;
+  departureTime: string;
+  seatNumbers: number[];
+  orderId: string;
+  holdExpiresAt: string;
+  nowMs?: number;
+}
+
+export interface SeatLockReleaseParams {
+  routeId: string;
+  date: string;
+  departureTime: string;
+  seatNumbers: number[];
+  orderId?: string;
+}
+
+export interface StoreAdapter {
+  readonly mode: 'firestore' | 'memory';
+  readState(): Promise<StoreData>;
+  saveState(
+    next: StoreData,
+    options?: {
+      syncMeta?: SyncBroadcastMeta;
+      deletedDocs?: Array<{ collection: string; id: string }>;
+    },
+  ): Promise<void>;
+  withLock<T>(fn: () => Promise<T>): Promise<T>;
+  acquireSeatLocks(
+    params: SeatLockAcquireParams,
+  ): Promise<{ ok: true } | { ok: false; conflictedSeats: number[] }>;
+  markSeatLocksPaid(params: {
+    routeId: string;
+    date: string;
+    departureTime: string;
+    seatNumbers: number[];
+    orderId: string;
+  }): Promise<void>;
+  releaseSeatLocks(params: SeatLockReleaseParams): Promise<void>;
+  saveBackupPayload(backupId: string, jsonText: string): Promise<void>;
+  readBackupPayload(backupId: string): Promise<string | null>;
+}
+
+export function safeDocId(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'doc_item';
+}
+
+export function expirePendingBookings(store: StoreData, nowMs = Date.now()): boolean {
+  let changed = false;
+  for (const b of store.bookings) {
+    if (b.paymentStatus === 'pending' && b.paymentHoldExpiresAt) {
+      const exp = new Date(b.paymentHoldExpiresAt).getTime();
+      if (Number.isFinite(exp) && exp <= nowMs) {
+        b.paymentStatus = 'cancelled';
+        b.bookingCode = null;
+        b.qrToken = null;
+        b.status = 'booked';
+        b.paymentFailureReason = 'Batas waktu pembayaran berakhir otomatis (kadaluarsa).';
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+export function normalizeBookingRecord(
+  raw: BookingRecord,
+  routes: RouteDefinition[],
+  buses: BusUnit[],
+  bosses: BossAccount[],
+): BookingRecord {
+  const matched = routes.find((r) => r.id === raw.routeId);
+  const bus = buses.find((b) => b.id === (raw.busId || matched?.busId)) ?? buses[0];
+  const boss = bus?.ownerBossId ? bosses.find((bs) => bs.id === bus.ownerBossId) : undefined;
+  const origin = raw.origin || matched?.origin || 'Labuan';
+  const destination = raw.destination || matched?.destination || 'Kalideres';
+  const stops =
+    Array.isArray(raw.stops) && raw.stops.length > 0
+      ? raw.stops
+      : matched?.stops ?? [origin, destination];
+  const route =
+    raw.route && raw.route.includes('→')
+      ? raw.route
+      : matched?.name ?? `${origin} → ${destination}`;
+  const paymentStatus = raw.paymentStatus || 'pending';
+  const settled = paymentStatus === 'paid' || paymentStatus === 'recovered';
+  const legacyCode = raw.id && raw.id.startsWith('M3C-') ? raw.id : null;
+  const bookingCode = settled ? raw.bookingCode || legacyCode : null;
+  const qrToken = settled ? raw.qrToken || null : null;
+
+  return {
+    ...raw,
+    txId: raw.txId || `TRX-${raw.id.replace(/^(M3C|ORD)-/, '')}`,
+    bookingCode,
+    qrToken,
+    routeId: raw.routeId || DEFAULT_ROUTE_ID,
+    route,
+    origin,
+    destination,
+    stops,
+    boardingStop: raw.boardingStop || origin,
+    alightingStop: raw.alightingStop || destination,
+    busId: raw.busId || bus?.id || 'bus-m3car-01',
+    busName: raw.busName || bus?.name || 'M3CAR Executive 01',
+    busCodeNumber: raw.busCodeNumber || bus?.codeNumber || 'M3C-01',
+    ownerBossEmail:
+      raw.ownerBossEmail || bus?.ownerBossEmail || boss?.ownerEmail || CENTRAL_ADMIN_EMAIL,
+    conductorEmail: raw.conductorEmail || bus?.conductorEmail || CENTRAL_ADMIN_EMAIL,
+    pricePerSeat: typeof raw.pricePerSeat === 'number' ? raw.pricePerSeat : TICKET_PRICE,
+    extraFee: typeof raw.extraFee === 'number' ? raw.extraFee : 0,
+    commissionAmount: typeof raw.commissionAmount === 'number' ? raw.commissionAmount : 0,
+    netBusRevenue:
+      typeof raw.netBusRevenue === 'number'
+        ? raw.netBusRevenue
+        : typeof raw.totalPrice === 'number'
+          ? raw.totalPrice
+          : raw.seatNumbers.length * TICKET_PRICE,
+    paymentQrId: raw.paymentQrId || DEFAULT_PAYMENT_QR.id,
+    paymentQrLabel: raw.paymentQrLabel || DEFAULT_PAYMENT_QR.label,
+    status: settled ? raw.status : 'booked',
+    paymentStatus,
+    walletCredited: Boolean(raw.walletCredited),
+    archived: Boolean(raw.archived),
+    recoveryHistory: Array.isArray(raw.recoveryHistory) ? raw.recoveryHistory : [],
+  };
+}
+
+export function createCleanBootstrapStore(): StoreData {
+  const routes = DEFAULT_ROUTES.map((r) => ({
+    ...r,
+    stops: [...r.stops],
+    segmentPrices: [...r.segmentPrices],
+    schedules: r.schedules.map((s) => ({ ...s })),
+  }));
+  const buses = DEFAULT_BUSES.map((b) => ({
+    ...b,
+    walletBalance: 0,
+    schedules: b.schedules.map((s) => ({ ...s })),
+  }));
+  const bosses = DEFAULT_BOSSES.map((b) => ({
+    ...b,
+    walletBalance: 0,
+    permissions: { ...b.permissions },
+  }));
+  const drivers = DEFAULT_DRIVERS.map((d) => ({ ...d }));
+  const paymentQrHistory: PaymentQrConfig[] = [{ ...DEFAULT_PAYMENT_QR }];
+  const pricing: PricingSettings = { ...DEFAULT_PRICING };
+  const generalSettings: GeneralSettings = { ...DEFAULT_GENERAL_SETTINGS };
+
+  return {
+    bookings: [],
+    routes,
+    buses,
+    pricing,
+    bosses,
+    drivers,
+    bossTopups: [],
+    walletTransactions: [],
+    paymentQrHistory,
+    generalSettings,
+    seatBlocks: [],
+    auditLogs: [
+      {
+        id: 'LOG-INIT-01',
+        timestamp: new Date().toISOString(),
+        actor: 'Sistem M3CAR',
+        category: 'umum',
+        action: 'INISIALISASI',
+        summary: `Ekosistem ${BUS_BRAND} (BUS.M3CAR.ID, BOS.M3CAR.ID, ADMIN.M3CAR.ID) siap produksi dengan Cloud Firestore & verifikasi pembayaran ketat.`,
+      },
+    ],
+    backups: [],
+  };
+}
+
+export function hydrateStore(parsed: Partial<StoreData>): StoreData {
+  const routes: RouteDefinition[] = (
+    Array.isArray(parsed.routes) && parsed.routes.length > 0 ? parsed.routes : DEFAULT_ROUTES
+  ).map((r) => ({
+    ...r,
+    stops: Array.isArray(r.stops) && r.stops.length >= 2 ? [...r.stops] : ['Labuan', 'Kalideres'],
+    segmentPrices: Array.isArray(r.segmentPrices) ? [...r.segmentPrices] : [],
+    schedules:
+      Array.isArray(r.schedules) && r.schedules.length > 0
+        ? r.schedules.map((s) => ({ ...s }))
+        : DEFAULT_SCHEDULES.map((s) => ({ ...s })),
+  }));
+
+  const bosses: BossAccount[] = (
+    Array.isArray(parsed.bosses) && parsed.bosses.length > 0 ? parsed.bosses : DEFAULT_BOSSES
+  ).map((b) => ({
+    ...b,
+    ownerEmail: b.ownerEmail || (b.contact?.includes('@') ? b.contact : CENTRAL_ADMIN_EMAIL),
+    walletBalance: typeof b.walletBalance === 'number' && Number.isFinite(b.walletBalance) ? Math.max(0, b.walletBalance) : 0,
+    permissions: {
+      canViewManifest: b.permissions?.canViewManifest !== false,
+      canManageBusSchedule: Boolean(b.permissions?.canManageBusSchedule),
+      canAdjustPromo: Boolean(b.permissions?.canAdjustPromo),
+      canExportFinance: b.permissions?.canExportFinance !== false,
+    },
+  }));
+
+  const buses: BusUnit[] = (
+    Array.isArray(parsed.buses) && parsed.buses.length > 0 ? parsed.buses : DEFAULT_BUSES
+  ).map((b) => {
+    const boss = b.ownerBossId ? bosses.find((bs) => bs.id === b.ownerBossId) : undefined;
+    return {
+      ...b,
+      ownerBossEmail: b.ownerBossEmail || boss?.ownerEmail || CENTRAL_ADMIN_EMAIL,
+      conductorEmail: b.conductorEmail || CENTRAL_ADMIN_EMAIL,
+      walletBalance:
+        typeof b.walletBalance === 'number' && Number.isFinite(b.walletBalance)
+          ? Math.max(0, b.walletBalance)
+          : 0,
+      schedules:
+        Array.isArray(b.schedules) && b.schedules.length > 0
+          ? b.schedules.map((s) => ({ ...s }))
+          : DEFAULT_SCHEDULES.map((s) => ({ ...s })),
+    };
+  });
+
+  const drivers: DriverMember[] = Array.isArray(parsed.drivers)
+    ? parsed.drivers
+    : DEFAULT_DRIVERS.map((d) => ({ ...d }));
+
+  const bossTopups: BossTopupRecord[] = Array.isArray(parsed.bossTopups)
+    ? parsed.bossTopups.map((t) => ({
+        ...t,
+        status: t.status || 'paid',
+        walletCredited: t.walletCredited ?? (t.status ? t.status === 'paid' : true),
+      }))
+    : [];
+
+  const walletTransactions: WalletTransactionRecord[] = Array.isArray(parsed.walletTransactions)
+    ? parsed.walletTransactions
+    : [];
+
+  const paymentQrHistory: PaymentQrConfig[] =
+    Array.isArray(parsed.paymentQrHistory) && parsed.paymentQrHistory.length > 0
+      ? parsed.paymentQrHistory
+      : [{ ...DEFAULT_PAYMENT_QR }];
+
+  const pricing: PricingSettings = parsed.pricing
+    ? { ...DEFAULT_PRICING, ...parsed.pricing }
+    : { ...DEFAULT_PRICING };
+
+  const generalSettings: GeneralSettings = parsed.generalSettings
+    ? { ...DEFAULT_GENERAL_SETTINGS, ...parsed.generalSettings }
+    : { ...DEFAULT_GENERAL_SETTINGS };
+
+  const seatBlocks: SeatBlockRule[] = Array.isArray(parsed.seatBlocks) ? parsed.seatBlocks : [];
+  const auditLogs: AuditLogEntry[] = Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [];
+  const backups: BackupSnapshotMeta[] = Array.isArray(parsed.backups) ? parsed.backups : [];
+  const rawBookings = Array.isArray(parsed.bookings) ? parsed.bookings : [];
+
+  return {
+    bookings: rawBookings.map((b) => normalizeBookingRecord(b, routes, buses, bosses)),
+    routes,
+    buses,
+    pricing,
+    bosses,
+    drivers,
+    bossTopups,
+    walletTransactions,
+    paymentQrHistory,
+    generalSettings,
+    seatBlocks,
+    auditLogs,
+    backups,
+  };
+}
+
+// ============================================================================
+// IN-MEMORY STORE (AUTOMATED TESTS & LOCAL DEV PREVIEW WITHOUT SA KEYS)
+// ============================================================================
+
+interface MemorySeatLock {
+  orderId: string;
+  status: 'pending' | 'paid';
+  holdExpiresAt: string;
+}
+
+export class MemoryStore implements StoreAdapter {
+  readonly mode = 'memory' as const;
+  private data: StoreData;
+  private lockChain: Promise<void> = Promise.resolve();
+  private seatLocks = new Map<string, MemorySeatLock>();
+  private backupPayloads = new Map<string, string>();
+  public readonly syncListeners = new Set<(meta: SyncBroadcastMeta) => void>();
+
+  constructor(initialData?: StoreData) {
+    this.data = initialData ? hydrateStore(initialData) : createCleanBootstrapStore();
+  }
+
+  async readState(): Promise<StoreData> {
+    return JSON.parse(JSON.stringify(this.data)) as StoreData;
+  }
+
+  async saveState(
+    next: StoreData,
+    options?: {
+      syncMeta?: SyncBroadcastMeta;
+      deletedDocs?: Array<{ collection: string; id: string }>;
+    },
+  ): Promise<void> {
+    this.data = JSON.parse(JSON.stringify(next)) as StoreData;
+    if (options?.syncMeta) {
+      for (const listener of this.syncListeners) {
+        try {
+          listener(options.syncMeta);
+        } catch {
+          // Ignore listener error
+        }
+      }
+    }
+  }
+
+  withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.lockChain.then(fn, fn);
+    this.lockChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private seatLockKey(routeId: string, date: string, departureTime: string, seat: number): string {
+    return `${safeDocId(routeId)}__${date}__${departureTime.replace(':', '')}__S${seat}`;
+  }
+
+  async acquireSeatLocks(
+    params: SeatLockAcquireParams,
+  ): Promise<{ ok: true } | { ok: false; conflictedSeats: number[] }> {
+    const nowMs = params.nowMs ?? Date.now();
+    const conflicts: number[] = [];
+    for (const seat of params.seatNumbers) {
+      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
+      const existing = this.seatLocks.get(key);
+      if (existing) {
+        if (existing.status === 'paid') {
+          conflicts.push(seat);
+        } else {
+          const exp = new Date(existing.holdExpiresAt).getTime();
+          if (Number.isFinite(exp) && exp > nowMs) {
+            conflicts.push(seat);
+          }
+        }
+      }
+    }
+    if (conflicts.length > 0) {
+      return { ok: false, conflictedSeats: conflicts };
+    }
+    for (const seat of params.seatNumbers) {
+      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
+      this.seatLocks.set(key, {
+        orderId: params.orderId,
+        status: 'pending',
+        holdExpiresAt: params.holdExpiresAt,
+      });
+    }
+    return { ok: true };
+  }
+
+  async markSeatLocksPaid(params: {
+    routeId: string;
+    date: string;
+    departureTime: string;
+    seatNumbers: number[];
+    orderId: string;
+  }): Promise<void> {
+    for (const seat of params.seatNumbers) {
+      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
+      this.seatLocks.set(key, {
+        orderId: params.orderId,
+        status: 'paid',
+        holdExpiresAt: '2099-12-31T23:59:59.000Z',
+      });
+    }
+  }
+
+  async releaseSeatLocks(params: SeatLockReleaseParams): Promise<void> {
+    for (const seat of params.seatNumbers) {
+      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
+      const existing = this.seatLocks.get(key);
+      if (!params.orderId || !existing || existing.orderId === params.orderId) {
+        this.seatLocks.delete(key);
+      }
+    }
+  }
+
+  async saveBackupPayload(backupId: string, jsonText: string): Promise<void> {
+    this.backupPayloads.set(backupId, jsonText);
+  }
+
+  async readBackupPayload(backupId: string): Promise<string | null> {
+    return this.backupPayloads.get(backupId) ?? null;
+  }
+}
+
+// ============================================================================
+// FIRESTORE REST STORE (CLOUDFLARE PAGES FUNCTIONS + PRODUCTION SERVER)
+// ============================================================================
+
+type FsValue =
+  | { nullValue: null }
+  | { booleanValue: boolean }
+  | { integerValue: string }
+  | { doubleValue: number }
+  | { timestampValue: string }
+  | { stringValue: string }
+  | { arrayValue: { values?: FsValue[] } }
+  | { mapValue: { fields?: Record<string, FsValue> } };
+
+interface FsDocument {
+  name?: string;
+  fields?: Record<string, FsValue>;
+  createTime?: string;
+  updateTime?: string;
+}
+
+function toFsValue(val: unknown): FsValue {
+  if (val === null || val === undefined) {
+    return { nullValue: null };
+  }
+  if (typeof val === 'boolean') {
+    return { booleanValue: val };
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { integerValue: '0' };
+    if (Number.isInteger(val)) return { integerValue: String(val) };
+    return { doubleValue: val };
+  }
+  if (typeof val === 'string') {
+    return { stringValue: val };
+  }
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map((item) => toFsValue(item)) } };
+  }
+  if (typeof val === 'object') {
+    const fields: Record<string, FsValue> = {};
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      if (v !== undefined) {
+        fields[k] = toFsValue(v);
+      }
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function fromFsValue(val: FsValue | undefined): unknown {
+  if (!val) return undefined;
+  if ('nullValue' in val) return null;
+  if ('booleanValue' in val) return val.booleanValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return val.doubleValue;
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('stringValue' in val) return val.stringValue;
+  if ('arrayValue' in val) {
+    return (val.arrayValue.values || []).map((v) => fromFsValue(v));
+  }
+  if ('mapValue' in val) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(val.mapValue.fields || {})) {
+      out[k] = fromFsValue(v);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function fromFsFields(fields: Record<string, FsValue> | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!fields) return out;
+  for (const [k, v] of Object.entries(fields)) {
+    out[k] = fromFsValue(v);
+  }
+  return out;
+}
+
+function toFsFields(obj: Record<string, unknown>): Record<string, FsValue> {
+  const fields: Record<string, FsValue> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== undefined) {
+      fields[k] = toFsValue(v);
+    }
+  }
+  return fields;
+}
+
+function cleanPlain<T>(obj: T): T {
+  return JSON.parse(JSON.stringify(obj)) as T;
+}
+
+export class FirestoreRestStore implements StoreAdapter {
+  readonly mode = 'firestore' as const;
+  private readonly projectId: string;
+  private readonly databaseId: string;
+  private readonly clientEmail: string;
+  private readonly privateKey: string;
+  private readonly dbRootPath: string;
+  private readonly docsBaseUrl: string;
+  private lockChain: Promise<void> = Promise.resolve();
+  private lastKnownDocs = new Map<string, string>();
+  private syncVersionCounter = 0;
+
+  constructor(env: AppEnv) {
+    this.projectId = getFirebaseProjectId(env);
+    this.databaseId = getFirebaseDatabaseId(env);
+    this.clientEmail = (env.FIREBASE_CLIENT_EMAIL || '').trim();
+    this.privateKey = (env.FIREBASE_PRIVATE_KEY || '').trim();
+    if (!this.projectId || !this.clientEmail || !this.privateKey) {
+      throw new Error(
+        'Konfigurasi Service Account Firestore (FIREBASE_CLIENT_EMAIL / FIREBASE_PRIVATE_KEY) belum lengkap.',
+      );
+    }
+    this.dbRootPath = `projects/${this.projectId}/databases/${this.databaseId}`;
+    this.docsBaseUrl = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents`;
+  }
+
+  private async getToken(): Promise<string> {
+    return getGoogleAccessToken(this.clientEmail, this.privateKey);
+  }
+
+  private docResourceName(collection: string, docId: string): string {
+    return `${this.dbRootPath}/documents/${collection}/${safeDocId(docId)}`;
+  }
+
+  private async listCollection(collection: string, token: string): Promise<Array<Record<string, unknown>>> {
+    const results: Array<Record<string, unknown>> = [];
+    let pageToken = '';
+    do {
+      const params = new URLSearchParams({ pageSize: '300' });
+      if (pageToken) params.set('pageToken', pageToken);
+      const res = await fetch(`${this.docsBaseUrl}/${collection}?${params.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.status === 404) break;
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`Firestore list ${collection} error (${res.status}): ${text.slice(0, 200)}`);
+      }
+      const json = (await res.json()) as { documents?: FsDocument[]; nextPageToken?: string };
+      for (const d of json.documents || []) {
+        const parsed = fromFsFields(d.fields);
+        const rawId = d.name?.split('/').pop() || '';
+        const cacheKey = `${collection}/${rawId}`;
+        this.lastKnownDocs.set(cacheKey, JSON.stringify(parsed));
+        results.push(parsed);
+      }
+      pageToken = json.nextPageToken || '';
+    } while (pageToken);
+    return results;
+  }
+
+  private async getDoc(
+    collection: string,
+    docId: string,
+    token: string,
+  ): Promise<Record<string, unknown> | null> {
+    const res = await fetch(`${this.docsBaseUrl}/${collection}/${safeDocId(docId)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(
+        `Firestore get ${collection}/${docId} error (${res.status}): ${text.slice(0, 200)}`,
+      );
+    }
+    const docJson = (await res.json()) as FsDocument;
+    const parsed = fromFsFields(docJson.fields);
+    this.lastKnownDocs.set(`${collection}/${safeDocId(docId)}`, JSON.stringify(parsed));
+    return parsed;
+  }
+
+  private async commitWrites(
+    writes: Array<Record<string, unknown>>,
+    token: string,
+    transaction?: string,
+  ): Promise<void> {
+    if (writes.length === 0) return;
+    const url = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents:commit`;
+    // Batch into chunks of 400 when not inside explicit transaction
+    const chunkSize = transaction ? writes.length : 400;
+    for (let i = 0; i < writes.length; i += chunkSize) {
+      const chunk = writes.slice(i, i + chunkSize);
+      const body: Record<string, unknown> = { writes: chunk };
+      if (transaction) body.transaction = transaction;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        const err = new Error(`Firestore commit error (${res.status}): ${text.slice(0, 300)}`);
+        (err as Error & { statusCode?: number }).statusCode = res.status;
+        throw err;
+      }
+    }
+  }
+
+  async readState(): Promise<StoreData> {
+    const token = await this.getToken();
+    const [
+      routesRaw,
+      busesRaw,
+      bossesRaw,
+      driversRaw,
+      bookingsRaw,
+      topupsRaw,
+      walletTxRaw,
+      qrRaw,
+      seatBlocksRaw,
+      auditLogsRaw,
+      backupsRaw,
+      settingsDoc,
+      syncDoc,
+    ] = await Promise.all([
+      this.listCollection('routes', token),
+      this.listCollection('buses', token),
+      this.listCollection('bosses', token),
+      this.listCollection('drivers', token),
+      this.listCollection('bookings', token),
+      this.listCollection('boss_topups', token),
+      this.listCollection('wallet_transactions', token),
+      this.listCollection('payment_qr', token),
+      this.listCollection('seat_blocks', token),
+      this.listCollection('audit_logs', token),
+      this.listCollection('backups', token),
+      this.getDoc('system_settings', 'global', token),
+      this.getDoc('public_sync', 'state', token),
+    ]);
+
+    if (syncDoc && typeof syncDoc.version === 'number') {
+      this.syncVersionCounter = Math.max(this.syncVersionCounter, syncDoc.version);
+    }
+
+    const isFreshDatabase =
+      !settingsDoc && routesRaw.length === 0 && busesRaw.length === 0 && bossesRaw.length === 0;
+
+    if (isFreshDatabase) {
+      const bootstrap = createCleanBootstrapStore();
+      await this.saveState(bootstrap, {
+        syncMeta: { eventType: 'bootstrap_initialized' },
+      });
+      return bootstrap;
+    }
+
+    const pricing: Partial<PricingSettings> = settingsDoc
+      ? {
+          m3carCommissionType:
+            settingsDoc.m3carCommissionType === 'fixed' ? 'fixed' : 'percent',
+          m3carCommissionValue: Number(settingsDoc.m3carCommissionValue ?? DEFAULT_PRICING.m3carCommissionValue),
+          extraFeeName: String(settingsDoc.extraFeeName ?? DEFAULT_PRICING.extraFeeName),
+          extraFeeAmount: Number(settingsDoc.extraFeeAmount ?? DEFAULT_PRICING.extraFeeAmount),
+        }
+      : {};
+
+    const generalSettings: Partial<GeneralSettings> = settingsDoc
+      ? {
+          tripAnnouncement: String(
+            settingsDoc.tripAnnouncement ?? DEFAULT_GENERAL_SETTINGS.tripAnnouncement,
+          ),
+          bookingEnabled: settingsDoc.bookingEnabled !== false,
+          maxSeatsPerBooking: Number(
+            settingsDoc.maxSeatsPerBooking ?? DEFAULT_GENERAL_SETTINGS.maxSeatsPerBooking,
+          ),
+          allowSameDayBooking: settingsDoc.allowSameDayBooking !== false,
+          requireWhatsappValidation: settingsDoc.requireWhatsappValidation !== false,
+          defaultPriceFallback: Number(
+            settingsDoc.defaultPriceFallback ?? DEFAULT_GENERAL_SETTINGS.defaultPriceFallback,
+          ),
+        }
+      : {};
+
+    const auditSorted = (auditLogsRaw as unknown as AuditLogEntry[]).sort(
+      (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime(),
+    );
+    const backupsSorted = (backupsRaw as unknown as BackupSnapshotMeta[]).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+    const walletSorted = (walletTxRaw as unknown as WalletTransactionRecord[]).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+    const topupsSorted = (topupsRaw as unknown as BossTopupRecord[]).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+
+    const hydrated = hydrateStore({
+      routes: routesRaw as unknown as RouteDefinition[],
+      buses: busesRaw as unknown as BusUnit[],
+      bosses: bossesRaw as unknown as BossAccount[],
+      drivers: driversRaw as unknown as DriverMember[],
+      bookings: bookingsRaw as unknown as BookingRecord[],
+      bossTopups: topupsSorted,
+      walletTransactions: walletSorted,
+      paymentQrHistory: qrRaw as unknown as PaymentQrConfig[],
+      seatBlocks: seatBlocksRaw as unknown as SeatBlockRule[],
+      auditLogs: auditSorted,
+      backups: backupsSorted,
+      pricing: { ...DEFAULT_PRICING, ...pricing },
+      generalSettings: { ...DEFAULT_GENERAL_SETTINGS, ...generalSettings },
+    });
+
+    return hydrated;
+  }
+
+  private stageCollectionWrites(
+    collection: string,
+    items: Array<Record<string, unknown>>,
+    writes: Array<Record<string, unknown>>,
+    nextCacheEntries: Map<string, string>,
+  ) {
+    for (const rawItem of items) {
+      const cleaned = cleanPlain(rawItem);
+      const id = safeDocId(String(cleaned.id || 'item'));
+      cleaned.id = id;
+      const cacheKey = `${collection}/${id}`;
+      const serialized = JSON.stringify(cleaned);
+      nextCacheEntries.set(cacheKey, serialized);
+      if (this.lastKnownDocs.get(cacheKey) !== serialized) {
+        writes.push({
+          update: {
+            name: this.docResourceName(collection, id),
+            fields: toFsFields(cleaned),
+          },
+        });
+      }
+    }
+  }
+
+  async saveState(
+    next: StoreData,
+    options?: {
+      syncMeta?: SyncBroadcastMeta;
+      deletedDocs?: Array<{ collection: string; id: string }>;
+    },
+  ): Promise<void> {
+    const token = await this.getToken();
+    const writes: Array<Record<string, unknown>> = [];
+    const nextCacheEntries = new Map<string, string>();
+
+    this.stageCollectionWrites('routes', next.routes as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites('buses', next.buses as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites('bosses', next.bosses as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites('drivers', next.drivers as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites('bookings', next.bookings as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites('boss_topups', next.bossTopups as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites(
+      'wallet_transactions',
+      next.walletTransactions.slice(0, 250) as unknown as Array<Record<string, unknown>>,
+      writes,
+      nextCacheEntries,
+    );
+    this.stageCollectionWrites('payment_qr', next.paymentQrHistory as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites('seat_blocks', next.seatBlocks as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    this.stageCollectionWrites(
+      'audit_logs',
+      next.auditLogs.slice(0, 200) as unknown as Array<Record<string, unknown>>,
+      writes,
+      nextCacheEntries,
+    );
+    this.stageCollectionWrites('backups', next.backups as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+
+    const nowIso = new Date().toISOString();
+    const globalSettingsDoc: Record<string, unknown> = cleanPlain({
+      id: 'global',
+      tripAnnouncement: next.generalSettings.tripAnnouncement,
+      bookingEnabled: next.generalSettings.bookingEnabled,
+      maxSeatsPerBooking: next.generalSettings.maxSeatsPerBooking,
+      allowSameDayBooking: next.generalSettings.allowSameDayBooking,
+      requireWhatsappValidation: next.generalSettings.requireWhatsappValidation,
+      defaultPriceFallback: next.generalSettings.defaultPriceFallback,
+      m3carCommissionType: next.pricing.m3carCommissionType,
+      m3carCommissionValue: next.pricing.m3carCommissionValue,
+      extraFeeName: next.pricing.extraFeeName,
+      extraFeeAmount: next.pricing.extraFeeAmount,
+      updatedAt: nowIso,
+    });
+    const settingsCacheKey = 'system_settings/global';
+    const settingsSerialized = JSON.stringify(globalSettingsDoc);
+    nextCacheEntries.set(settingsCacheKey, settingsSerialized);
+    if (this.lastKnownDocs.get(settingsCacheKey) !== settingsSerialized) {
+      writes.push({
+        update: {
+          name: this.docResourceName('system_settings', 'global'),
+          fields: toFsFields(globalSettingsDoc),
+        },
+      });
+    }
+
+    if (options?.deletedDocs) {
+      for (const del of options.deletedDocs) {
+        const cleanId = safeDocId(del.id);
+        writes.push({ delete: this.docResourceName(del.collection, cleanId) });
+        this.lastKnownDocs.delete(`${del.collection}/${cleanId}`);
+      }
+    }
+
+    if (options?.syncMeta || writes.length > 0) {
+      this.syncVersionCounter = Math.max(Date.now(), this.syncVersionCounter + 1);
+      const syncPayload: Record<string, unknown> = {
+        id: 'state',
+        version: this.syncVersionCounter,
+        lastEvent: options?.syncMeta?.eventType || 'state_updated',
+        routeId: options?.syncMeta?.routeId || '',
+        date: options?.syncMeta?.date || '',
+        departureTime: options?.syncMeta?.departureTime || '',
+        updatedAt: nowIso,
+      };
+      writes.push({
+        update: {
+          name: this.docResourceName('public_sync', 'state'),
+          fields: toFsFields(syncPayload),
+        },
+      });
+    }
+
+    await this.commitWrites(writes, token);
+    for (const [k, v] of nextCacheEntries.entries()) {
+      this.lastKnownDocs.set(k, v);
+    }
+  }
+
+  withLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.lockChain.then(fn, fn);
+    this.lockChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private seatLockDocId(routeId: string, date: string, departureTime: string, seat: number): string {
+    return `${safeDocId(routeId)}__${date}__${departureTime.replace(':', '')}__S${seat}`;
+  }
+
+  async acquireSeatLocks(
+    params: SeatLockAcquireParams,
+  ): Promise<{ ok: true } | { ok: false; conflictedSeats: number[] }> {
+    const token = await this.getToken();
+    const nowMs = params.nowMs ?? Date.now();
+    const beginUrl = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents:beginTransaction`;
+    const beginRes = await fetch(beginUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ options: { readWrite: {} } }),
+    });
+    if (!beginRes.ok) {
+      const txt = await beginRes.text().catch(() => '');
+      throw new Error(`Firestore beginTransaction failed (${beginRes.status}): ${txt.slice(0, 200)}`);
+    }
+    const { transaction } = (await beginRes.json()) as { transaction: string };
+    const rollback = async () => {
+      await fetch(`https://firestore.googleapis.com/v1/${this.dbRootPath}/documents:rollback`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transaction }),
+      }).catch(() => undefined);
+    };
+
+    try {
+      const docNames = params.seatNumbers.map((seat) =>
+        this.docResourceName(
+          'seat_locks',
+          this.seatLockDocId(params.routeId, params.date, params.departureTime, seat),
+        ),
+      );
+      const batchGetRes = await fetch(
+        `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents:batchGet`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ documents: docNames, transaction }),
+        },
+      );
+      if (!batchGetRes.ok) {
+        throw new Error(`Firestore batchGet failed (${batchGetRes.status})`);
+      }
+
+      const textBody = await batchGetRes.text();
+      const parsedResponses = JSON.parse(textBody) as Array<{
+        found?: FsDocument;
+        missing?: string;
+      }>;
+
+      const conflicts: number[] = [];
+      const existingUpdateTimes = new Map<string, string | undefined>();
+      for (const entry of parsedResponses) {
+        if (entry.found?.name) {
+          const lockData = fromFsFields(entry.found.fields);
+          const seatNum = Number(lockData.seatNumber);
+          const status = String(lockData.status || 'pending');
+          const expMs = new Date(String(lockData.holdExpiresAt || '')).getTime();
+          if (status === 'paid' || (status === 'pending' && Number.isFinite(expMs) && expMs > nowMs)) {
+            if (Number.isInteger(seatNum)) conflicts.push(seatNum);
+          } else {
+            existingUpdateTimes.set(entry.found.name, entry.found.updateTime);
+          }
+        }
+      }
+
+      if (conflicts.length > 0) {
+        await rollback();
+        return { ok: false, conflictedSeats: conflicts.sort((a, b) => a - b) };
+      }
+
+      const nowIso = new Date(nowMs).toISOString();
+      const writes = params.seatNumbers.map((seat) => {
+        const docId = this.seatLockDocId(params.routeId, params.date, params.departureTime, seat);
+        const name = this.docResourceName('seat_locks', docId);
+        const existingUt = existingUpdateTimes.get(name);
+        return {
+          update: {
+            name,
+            fields: toFsFields({
+              id: docId,
+              routeId: params.routeId,
+              date: params.date,
+              departureTime: params.departureTime,
+              seatNumber: seat,
+              orderId: params.orderId,
+              status: 'pending',
+              holdExpiresAt: params.holdExpiresAt,
+              updatedAt: nowIso,
+            }),
+          },
+          currentDocument: existingUt ? { updateTime: existingUt } : { exists: false },
+        };
+      });
+
+      await this.commitWrites(writes, token, transaction);
+      return { ok: true };
+    } catch (err) {
+      await rollback();
+      const status = (err as Error & { statusCode?: number }).statusCode;
+      if (status === 409 || status === 400) {
+        return { ok: false, conflictedSeats: [...params.seatNumbers] };
+      }
+      throw err;
+    }
+  }
+
+  async markSeatLocksPaid(params: {
+    routeId: string;
+    date: string;
+    departureTime: string;
+    seatNumbers: number[];
+    orderId: string;
+  }): Promise<void> {
+    const token = await this.getToken();
+    const nowIso = new Date().toISOString();
+    const writes = params.seatNumbers.map((seat) => {
+      const docId = this.seatLockDocId(params.routeId, params.date, params.departureTime, seat);
+      return {
+        update: {
+          name: this.docResourceName('seat_locks', docId),
+          fields: toFsFields({
+            id: docId,
+            routeId: params.routeId,
+            date: params.date,
+            departureTime: params.departureTime,
+            seatNumber: seat,
+            orderId: params.orderId,
+            status: 'paid',
+            holdExpiresAt: '2099-12-31T23:59:59.000Z',
+            updatedAt: nowIso,
+          }),
+        },
+      };
+    });
+    await this.commitWrites(writes, token);
+  }
+
+  async releaseSeatLocks(params: SeatLockReleaseParams): Promise<void> {
+    const token = await this.getToken();
+    const writes = params.seatNumbers.map((seat) => ({
+      delete: this.docResourceName(
+        'seat_locks',
+        this.seatLockDocId(params.routeId, params.date, params.departureTime, seat),
+      ),
+    }));
+    await this.commitWrites(writes, token).catch(() => undefined);
+  }
+
+  async saveBackupPayload(backupId: string, jsonText: string): Promise<void> {
+    const token = await this.getToken();
+    const docId = safeDocId(backupId);
+    await this.commitWrites(
+      [
+        {
+          update: {
+            name: this.docResourceName('backup_payloads', docId),
+            fields: toFsFields({
+              id: docId,
+              payloadJson: jsonText,
+              createdAt: new Date().toISOString(),
+            }),
+          },
+        },
+      ],
+      token,
+    );
+  }
+
+  async readBackupPayload(backupId: string): Promise<string | null> {
+    const token = await this.getToken();
+    const doc = await this.getDoc('backup_payloads', backupId, token);
+    if (!doc || typeof doc.payloadJson !== 'string') return null;
+    return doc.payloadJson;
+  }
+}
+
+export function createStoreFromEnv(env: AppEnv): StoreAdapter {
+  const hasServiceAccount = Boolean(
+    (env.FIREBASE_CLIENT_EMAIL || '').trim() && (env.FIREBASE_PRIVATE_KEY || '').trim(),
+  );
+  if (hasServiceAccount) {
+    return new FirestoreRestStore(env);
+  }
+  return new MemoryStore();
+}
+
+export const SYSTEM_VERSION_TAG = `${randomHex(2)}`;

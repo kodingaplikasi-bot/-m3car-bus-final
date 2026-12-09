@@ -1,0 +1,510 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives & Identity Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'kodingapliksi@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidEmailField(val) {
+      return val is string && val.size() >= 5 && val.size() <= 120;
+    }
+
+    // 3. Entity Schema Validation Helpers (isValid[Entity])
+    function isValidAdminRole(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt']) &&
+        isValidId(data.uid) &&
+        isValidEmailField(data.email) &&
+        (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'displayName', 'email', 'portalPreference', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == request.auth.uid &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+        isValidEmailField(data.email) &&
+        data.email == request.auth.token.email &&
+        (!('portalPreference' in data) || data.portalPreference in ['bus', 'bos', 'admin']) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRoute(data) {
+      return data.keys().hasAll(['id', 'name', 'origin', 'destination', 'stops', 'directionType', 'active', 'basePrice', 'busId', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'origin', 'destination', 'stops', 'directionType', 'pairedRouteId', 'active', 'basePrice', 'segmentPrices', 'schedules', 'busId', 'tripInfo', 'ledLabel', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 3 && data.name.size() <= 120 &&
+        data.origin is string && data.origin.size() >= 2 && data.origin.size() <= 60 &&
+        data.destination is string && data.destination.size() >= 2 && data.destination.size() <= 60 &&
+        data.stops is list && data.stops.size() >= 2 && data.stops.size() <= 20 &&
+        data.stops[0] is string && data.stops[0].size() <= 60 &&
+        data.directionType in ['outbound', 'return'] &&
+        (!('pairedRouteId' in data) || (data.pairedRouteId is string && data.pairedRouteId.size() <= 80)) &&
+        data.active is bool &&
+        (data.basePrice is int || data.basePrice is float) && data.basePrice >= 0 && data.basePrice <= 10000000 &&
+        (!('segmentPrices' in data) || (data.segmentPrices is list && data.segmentPrices.size() <= 40)) &&
+        (!('schedules' in data) || (data.schedules is list && data.schedules.size() <= 24)) &&
+        isValidId(data.busId) &&
+        (!('tripInfo' in data) || (data.tripInfo is string && data.tripInfo.size() <= 400)) &&
+        (!('ledLabel' in data) || (data.ledLabel is string && data.ledLabel.size() <= 120)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBusUnit(data) {
+      return data.keys().hasAll(['id', 'name', 'codeNumber', 'seatCount', 'seatLayout', 'active', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'codeNumber', 'seatCount', 'seatLayout', 'schedules', 'ownerBossId', 'ownerBossEmail', 'conductorName', 'conductorEmail', 'conductorPhone', 'walletBalance', 'active', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        data.codeNumber is string && data.codeNumber.size() >= 2 && data.codeNumber.size() <= 60 &&
+        (data.seatCount is int || data.seatCount is float) && data.seatCount >= 4 && data.seatCount <= 60 &&
+        data.seatLayout in ['2-2', '2-1', '1-2'] &&
+        (!('schedules' in data) || (data.schedules is list && data.schedules.size() <= 24)) &&
+        (!('ownerBossId' in data) || data.ownerBossId == null || (data.ownerBossId is string && data.ownerBossId.size() <= 80)) &&
+        (!('ownerBossEmail' in data) || data.ownerBossEmail == null || (data.ownerBossEmail is string && data.ownerBossEmail.size() <= 120)) &&
+        (!('conductorName' in data) || (data.conductorName is string && data.conductorName.size() <= 80)) &&
+        (!('conductorEmail' in data) || (data.conductorEmail is string && data.conductorEmail.size() <= 120)) &&
+        (!('conductorPhone' in data) || (data.conductorPhone is string && data.conductorPhone.size() <= 30)) &&
+        (!('walletBalance' in data) || ((data.walletBalance is int || data.walletBalance is float) && data.walletBalance >= 0 && data.walletBalance <= 1000000000)) &&
+        data.active is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBossAccount(data) {
+      return data.keys().hasAll(['id', 'name', 'ownerEmail', 'walletBalance', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'ownerEmail', 'contact', 'companyLabel', 'walletBalance', 'active', 'permissions', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        isValidEmailField(data.ownerEmail) &&
+        (!('contact' in data) || (data.contact is string && data.contact.size() <= 60)) &&
+        (!('companyLabel' in data) || (data.companyLabel is string && data.companyLabel.size() <= 80)) &&
+        (data.walletBalance is int || data.walletBalance is float) && data.walletBalance >= 0 && data.walletBalance <= 1000000000 &&
+        data.active is bool &&
+        (!('permissions' in data) || data.permissions is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDriverMember(data) {
+      return data.keys().hasAll(['id', 'busId', 'ownerBossId', 'ownerEmail', 'name', 'active', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'busId', 'ownerBossId', 'ownerEmail', 'name', 'phone', 'licenseNumber', 'active', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.busId) &&
+        isValidId(data.ownerBossId) &&
+        isValidEmailField(data.ownerEmail) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 80 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 30)) &&
+        (!('licenseNumber' in data) || (data.licenseNumber is string && data.licenseNumber.size() <= 40)) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBossTopup(data) {
+      return data.keys().hasAll(['id', 'bossId', 'ownerEmail', 'amount', 'method', 'status', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'bossId', 'busId', 'busName', 'ownerEmail', 'amount', 'method', 'status', 'txId', 'note', 'walletCredited', 'gatewayTransactionId', 'gatewayStatus', 'gatewayRedirectUrl', 'verifiedAt', 'verifiedBy', 'failureReason', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.bossId) &&
+        (!('busId' in data) || isValidId(data.busId)) &&
+        (!('busName' in data) || (data.busName is string && data.busName.size() <= 80)) &&
+        isValidEmailField(data.ownerEmail) &&
+        (data.amount is int || data.amount is float) && data.amount >= 10000 && data.amount <= 500000000 &&
+        data.method is string && data.method.size() >= 2 && data.method.size() <= 60 &&
+        data.status in ['pending', 'paid', 'failed', 'cancelled'] &&
+        (!('walletCredited' in data) || data.walletCredited is bool) &&
+        (!('note' in data) || (data.note is string && data.note.size() <= 200)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWalletTransaction(data) {
+      return data.keys().hasAll(['id', 'busId', 'bossId', 'ownerEmail', 'type', 'direction', 'amount', 'balanceBefore', 'balanceAfter', 'description', 'actor', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'busId', 'busName', 'bossId', 'ownerEmail', 'type', 'direction', 'amount', 'balanceBefore', 'balanceAfter', 'description', 'referenceId', 'actor', 'createdAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.busId) &&
+        isValidId(data.bossId) &&
+        isValidEmailField(data.ownerEmail) &&
+        data.type in ['topup', 'ticket_credit', 'commission_deduction', 'operational_deduction', 'settlement_payout', 'manual_adjustment'] &&
+        data.direction in ['credit', 'debit'] &&
+        (data.amount is int || data.amount is float) && data.amount >= 0 && data.amount <= 500000000 &&
+        (data.balanceBefore is int || data.balanceBefore is float) && data.balanceBefore >= 0 &&
+        (data.balanceAfter is int || data.balanceAfter is float) && data.balanceAfter >= 0 &&
+        data.description is string && data.description.size() >= 2 && data.description.size() <= 300 &&
+        data.actor is string && data.actor.size() >= 2 && data.actor.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPaymentQr(data) {
+      return data.keys().hasAll(['id', 'label', 'qrPayload', 'sourceType', 'active', 'verified', 'createdBy', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'label', 'qrPayload', 'sourceType', 'active', 'verified', 'createdBy', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.label is string && data.label.size() >= 2 && data.label.size() <= 80 &&
+        data.qrPayload is string && data.qrPayload.size() >= 4 && data.qrPayload.size() <= 1000 &&
+        data.sourceType in ['manual', 'camera', 'upload'] &&
+        data.active is bool &&
+        data.verified is bool &&
+        data.createdBy is string && data.createdBy.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidBooking(data) {
+      return data.keys().hasAll(['id', 'txId', 'passengerName', 'whatsapp', 'routeId', 'busId', 'date', 'departureTime', 'seatNumbers', 'totalPrice', 'status', 'paymentStatus', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'txId', 'bookingCode', 'qrToken', 'passengerName', 'whatsapp', 'routeId', 'route', 'origin', 'destination', 'boardingStop', 'alightingStop', 'busId', 'busName', 'busCodeNumber', 'ownerBossEmail', 'conductorEmail', 'date', 'departureTime', 'seatNumbers', 'pricePerSeat', 'extraFee', 'commissionAmount', 'netBusRevenue', 'totalPrice', 'paymentQrId', 'paymentQrLabel', 'status', 'paymentStatus', 'paymentProofHash', 'paymentVerifiedAt', 'paymentVerifiedBy', 'walletCredited', 'archived', 'recoveryHistory', 'source', 'checkedInAt', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        isValidId(data.txId) &&
+        (!('bookingCode' in data) || data.bookingCode == null || isValidId(data.bookingCode)) &&
+        (!('qrToken' in data) || data.qrToken == null || (data.qrToken is string && data.qrToken.size() <= 1200)) &&
+        data.passengerName is string && data.passengerName.size() >= 2 && data.passengerName.size() <= 80 &&
+        data.whatsapp is string && data.whatsapp.size() >= 8 && data.whatsapp.size() <= 24 &&
+        isValidId(data.routeId) &&
+        isValidId(data.busId) &&
+        (!('ownerBossEmail' in data) || (data.ownerBossEmail is string && data.ownerBossEmail.size() <= 120)) &&
+        (!('conductorEmail' in data) || (data.conductorEmail is string && data.conductorEmail.size() <= 120)) &&
+        data.date is string && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.departureTime is string && data.departureTime.matches('^\\d{2}:\\d{2}$') &&
+        data.seatNumbers is list && data.seatNumbers.size() >= 1 && data.seatNumbers.size() <= 20 &&
+        data.seatNumbers[0] is int &&
+        (data.totalPrice is int || data.totalPrice is float) && data.totalPrice >= 0 && data.totalPrice <= 100000000 &&
+        data.status in ['booked', 'checked_in'] &&
+        data.paymentStatus in ['paid', 'pending', 'failed', 'cancelled', 'recovered'] &&
+        (data.paymentStatus in ['paid', 'recovered'] || ((!('bookingCode' in data) || data.bookingCode == null) && (!('qrToken' in data) || data.qrToken == null) && data.status == 'booked')) &&
+        (!('paymentProofHash' in data) || data.paymentProofHash == null || (data.paymentProofHash is string && data.paymentProofHash.size() <= 128)) &&
+        (!('paymentVerifiedAt' in data) || data.paymentVerifiedAt == null || (data.paymentVerifiedAt is string && data.paymentVerifiedAt.size() <= 64)) &&
+        (!('paymentVerifiedBy' in data) || data.paymentVerifiedBy == null || (data.paymentVerifiedBy is string && data.paymentVerifiedBy.size() <= 120)) &&
+        (!('walletCredited' in data) || data.walletCredited is bool) &&
+        (!('archived' in data) || data.archived is bool) &&
+        (!('recoveryHistory' in data) || (data.recoveryHistory is list && data.recoveryHistory.size() <= 30)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSystemSettings(data) {
+      return data.keys().hasAll(['id', 'bookingEnabled', 'maxSeatsPerBooking', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'tripAnnouncement', 'bookingEnabled', 'maxSeatsPerBooking', 'allowSameDayBooking', 'requireWhatsappValidation', 'defaultPriceFallback', 'm3carCommissionType', 'm3carCommissionValue', 'extraFeeName', 'extraFeeAmount', 'updatedAt']) &&
+        isValidId(data.id) &&
+        (!('tripAnnouncement' in data) || (data.tripAnnouncement is string && data.tripAnnouncement.size() <= 500)) &&
+        data.bookingEnabled is bool &&
+        (data.maxSeatsPerBooking is int || data.maxSeatsPerBooking is float) && data.maxSeatsPerBooking >= 1 && data.maxSeatsPerBooking <= 44 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['id', 'actor', 'category', 'action', 'summary', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'actor', 'category', 'action', 'summary', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.actor is string && data.actor.size() >= 2 && data.actor.size() <= 120 &&
+        data.category in ['rute', 'bus', 'harga', 'bos', 'qr', 'transaksi', 'umum', 'keamanan'] &&
+        data.action is string && data.action.size() >= 2 && data.action.size() <= 80 &&
+        data.summary is string && data.summary.size() >= 2 && data.summary.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidBackupSnapshot(data) {
+      return data.keys().hasAll(['id', 'triggerType', 'createdBy', 'createdAt']) &&
+        data.keys().hasOnly(['id', 'triggerType', 'recordCounts', 'createdBy', 'createdAt']) &&
+        isValidId(data.id) &&
+        data.triggerType in ['auto', 'manual'] &&
+        (!('recordCounts' in data) || data.recordCounts is map) &&
+        data.createdBy is string && data.createdBy.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+
+    // Startup connection test probe
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+    }
+
+    // Public real-time sync signal (non-PII monotonic version counter for live frontend refresh)
+    match /public_sync/{docId} {
+      allow get: if isValidId(docId) && docId == 'state';
+      allow list: if false;
+      allow create, update: if isValidId(docId) && docId == 'state' && isAdmin();
+      allow delete: if false;
+    }
+
+    // Server-side atomic seat locks (strictly backend-only; zero client access)
+    match /seat_locks/{lockId} {
+      allow read, write: if false;
+    }
+
+    // Central Admin Registry (readable only by own UID or Admin; writable only by Admin)
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && isVerifiedUser() && (request.auth.uid == adminId || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(adminId) && isAdmin() && isValidAdminRole(incoming()) && incoming().createdAt == request.time;
+      allow delete: if isValidId(adminId) && isAdmin() && adminId != request.auth.uid;
+    }
+
+    // User Profiles (strictly own profile or Admin; no self-assigned role fields)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) &&
+        isVerifiedUser() &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) &&
+        isVerifiedUser() &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'portalPreference', 'updatedAt']);
+    }
+
+    // Routes (non-PII operational config; public readable, Admin writable)
+    match /routes/{routeId} {
+      allow get: if isValidId(routeId);
+      allow list: if resource.data.active == true || isAdmin();
+      allow create: if isValidId(routeId) &&
+        isAdmin() &&
+        isValidRoute(incoming()) &&
+        incoming().id == routeId &&
+        exists(/databases/$(database)/documents/buses/$(incoming().busId)) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(routeId) &&
+        isAdmin() &&
+        isValidRoute(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'origin', 'destination', 'stops', 'directionType', 'pairedRouteId', 'active', 'basePrice', 'segmentPrices', 'schedules', 'busId', 'tripInfo', 'ledLabel', 'updatedAt']);
+      allow delete: if isValidId(routeId) && isAdmin();
+    }
+
+    // Buses (contains conductorPhone/email PII: only Admin, owner Boss, or assigned Conductor; walletBalance Admin/server only)
+    match /buses/{busId} {
+      allow get: if isValidId(busId) && isVerifiedUser() && (
+        isAdmin() ||
+        existing().ownerBossEmail == request.auth.token.email ||
+        existing().conductorEmail == request.auth.token.email
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() ||
+        resource.data.ownerBossEmail == request.auth.token.email ||
+        resource.data.conductorEmail == request.auth.token.email
+      );
+      allow create: if isValidId(busId) &&
+        isAdmin() &&
+        isValidBusUnit(incoming()) &&
+        incoming().id == busId &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(busId) &&
+        isAdmin() &&
+        isValidBusUnit(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'codeNumber', 'seatCount', 'seatLayout', 'schedules', 'ownerBossId', 'ownerBossEmail', 'conductorName', 'conductorEmail', 'conductorPhone', 'walletBalance', 'active', 'updatedAt']);
+      allow delete: if isValidId(busId) && isAdmin();
+    }
+
+    // Boss Accounts (strictly owner Boss or Admin read; Admin-only updates so Boss CANNOT self-credit walletBalance!)
+    match /bosses/{bossId} {
+      allow get: if isValidId(bossId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
+      allow create: if isValidId(bossId) &&
+        isAdmin() &&
+        isValidBossAccount(incoming()) &&
+        incoming().id == bossId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(bossId) &&
+        isAdmin() &&
+        isValidBossAccount(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ownerEmail', 'contact', 'companyLabel', 'walletBalance', 'active', 'permissions', 'updatedAt']);
+      allow delete: if isValidId(bossId) && isAdmin();
+    }
+
+    // Drivers (strictly owned by Boss matching verified email + parent bus exists, or Admin)
+    match /drivers/{driverId} {
+      allow get: if isValidId(driverId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
+      allow create: if isValidId(driverId) &&
+        isVerifiedUser() &&
+        isValidDriverMember(incoming()) &&
+        incoming().id == driverId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/buses/$(incoming().busId)) &&
+        (isAdmin() || (
+          incoming().ownerEmail == request.auth.token.email &&
+          get(/databases/$(database)/documents/buses/$(incoming().busId)).data.ownerBossEmail == request.auth.token.email
+        ));
+      allow update: if isValidId(driverId) &&
+        isVerifiedUser() &&
+        isValidDriverMember(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().ownerBossId == existing().ownerBossId &&
+        incoming().ownerEmail == existing().ownerEmail &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (isAdmin() || existing().ownerEmail == request.auth.token.email) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['busId', 'name', 'phone', 'licenseNumber', 'active', 'updatedAt']);
+      allow delete: if isValidId(driverId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
+    }
+
+    // Boss Top-ups (client creation strictly pending + uncredited; status settlement strictly server-side / Admin)
+    match /boss_topups/{topupId} {
+      allow get: if isValidId(topupId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
+      allow create: if isValidId(topupId) &&
+        isVerifiedUser() &&
+        isValidBossTopup(incoming()) &&
+        incoming().id == topupId &&
+        incoming().status == 'pending' &&
+        (!('walletCredited' in incoming()) || incoming().walletCredited == false) &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/bosses/$(incoming().bossId)) &&
+        (isAdmin() || (
+          incoming().ownerEmail == request.auth.token.email &&
+          get(/databases/$(database)/documents/bosses/$(incoming().bossId)).data.ownerEmail == request.auth.token.email
+        ));
+      allow update, delete: if false;
+    }
+
+    // Immutable Wallet Transaction Ledger (credits, commissions, top-ups, operational deductions)
+    match /wallet_transactions/{txId} {
+      allow get: if isValidId(txId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
+      allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
+      allow create: if isValidId(txId) &&
+        isAdmin() &&
+        isValidWalletTransaction(incoming()) &&
+        incoming().id == txId &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Payment QR Configs (active/verified readable publicly for payment UI; history & writes strictly Admin)
+    match /payment_qr/{qrId} {
+      allow get: if isValidId(qrId) && ((existing().active == true && existing().verified == true) || isAdmin());
+      allow list: if (resource.data.active == true && resource.data.verified == true) || isAdmin();
+      allow create: if isValidId(qrId) &&
+        isAdmin() &&
+        isValidPaymentQr(incoming()) &&
+        incoming().id == qrId &&
+        incoming().createdBy == request.auth.token.email &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(qrId) &&
+        isAdmin() &&
+        isValidPaymentQr(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['label', 'qrPayload', 'sourceType', 'active', 'verified', 'updatedAt']);
+      allow delete: if isValidId(qrId) && isAdmin();
+    }
+
+    // Bookings & Transactions (strict PII isolation + immutable proof: no delete allowed!)
+    match /bookings/{bookingId} {
+      allow get: if isValidId(bookingId) && isVerifiedUser() && (
+        isAdmin() ||
+        existing().ownerBossEmail == request.auth.token.email ||
+        existing().conductorEmail == request.auth.token.email
+      );
+      allow list: if isVerifiedUser() && (
+        isAdmin() ||
+        resource.data.ownerBossEmail == request.auth.token.email ||
+        resource.data.conductorEmail == request.auth.token.email
+      );
+      allow create: if isValidId(bookingId) &&
+        isAdmin() &&
+        isValidBooking(incoming()) &&
+        incoming().id == bookingId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(bookingId) &&
+        isVerifiedUser() &&
+        isValidBooking(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().txId == existing().txId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['bookingCode', 'qrToken', 'passengerName', 'whatsapp', 'boardingStop', 'alightingStop', 'seatNumbers', 'totalPrice', 'commissionAmount', 'netBusRevenue', 'status', 'paymentStatus', 'paymentProofHash', 'paymentVerifiedAt', 'paymentVerifiedBy', 'walletCredited', 'archived', 'recoveryHistory', 'checkedInAt', 'ownerBossEmail', 'conductorEmail', 'updatedAt'])) ||
+          (existing().conductorEmail == request.auth.token.email && existing().paymentStatus in ['paid', 'recovered'] && existing().status == 'booked' && incoming().status == 'checked_in' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkedInAt', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // System Settings
+    match /system_settings/{settingId} {
+      allow get: if isValidId(settingId);
+      allow create, update: if isValidId(settingId) &&
+        isAdmin() &&
+        isValidSystemSettings(incoming()) &&
+        incoming().id == settingId &&
+        incoming().updatedAt == request.time;
+    }
+
+    // Audit Logs (Append-only by verified Admin/Boss/Conductor; immutable forever)
+    match /audit_logs/{logId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(logId) &&
+        isVerifiedUser() &&
+        isValidAuditLog(incoming()) &&
+        incoming().id == logId &&
+        incoming().createdAt == request.time &&
+        (isAdmin() || incoming().actor == request.auth.token.email);
+      allow update, delete: if false;
+    }
+
+    // Backup Snapshots & Payloads (Admin only, immutable)
+    match /backups/{backupId} {
+      allow get, list: if isAdmin();
+      allow create: if isValidId(backupId) &&
+        isAdmin() &&
+        isValidBackupSnapshot(incoming()) &&
+        incoming().id == backupId &&
+        incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /backup_payloads/{backupId} {
+      allow get: if isValidId(backupId) && isAdmin();
+      allow list: if false;
+      allow create: if isValidId(backupId) && isAdmin();
+      allow update, delete: if false;
+    }
+  }
+}

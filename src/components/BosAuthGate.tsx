@@ -1,0 +1,150 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Briefcase, LogIn, LogOut, ShieldAlert } from 'lucide-react';
+import { BOS_BRAND } from '../constants/busConfig.ts';
+import { signInWithGoogle, signOutFirebase, subscribeAuth } from '../firebase.ts';
+import type { AuthMeResponse } from '../types/bus.ts';
+
+interface BosAuthGateProps {
+  children: (props: { token: string; email: string; onLogout: () => void }) => React.ReactNode;
+}
+
+export default function BosAuthGate({ children }: BosAuthGateProps) {
+  const [authReady, setAuthReady] = useState(false);
+  const [token, setToken] = useState<string>('');
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [error, setError] = useState('');
+
+  const verifyRole = useCallback(async (idToken: string) => {
+    setChecking(true);
+    setError('');
+    try {
+      const res = await fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const payload = (await res.json().catch(() => ({}))) as AuthMeResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(payload.error || 'Gagal memverifikasi akun Bos Bus dengan server.');
+      }
+      setAuthMe(payload);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Gagal memverifikasi akun Bos Bus dengan server.',
+      );
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const unsub = subscribeAuth(async (user) => {
+      if (!user) {
+        setToken('');
+        setAuthMe(null);
+        setAuthReady(true);
+        return;
+      }
+      try {
+        const tok = await user.getIdToken();
+        setToken(tok);
+        await verifyRole(tok);
+      } catch {
+        setToken('');
+        setAuthMe(null);
+      } finally {
+        setAuthReady(true);
+      }
+    });
+    return unsub;
+  }, [verifyRole]);
+
+  const handleLogin = async () => {
+    setError('');
+    setChecking(true);
+    try {
+      const user = await signInWithGoogle();
+      const tok = await user.getIdToken();
+      setToken(tok);
+      await verifyRole(tok);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Login Google dibatalkan atau gagal.');
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await signOutFirebase();
+    setToken('');
+    setAuthMe(null);
+  };
+
+  if (!authReady || checking) {
+    return (
+      <div className="flex flex-1 items-center justify-center bg-[#0B1120] p-6">
+        <p className="text-sm text-slate-400">Memverifikasi sesi Firebase {BOS_BRAND}...</p>
+      </div>
+    );
+  }
+
+  if (token && authMe?.authenticated && authMe.roles.isBoss && authMe.email) {
+    return <>{children({ token, email: authMe.email, onLogout: handleLogout })}</>;
+  }
+
+  return (
+    <div className="flex flex-1 items-center justify-center bg-[#0B1120] p-4 sm:p-6">
+      <div className="w-full max-w-md rounded-2xl border border-white/10 bg-[#111827] p-6 shadow-2xl space-y-5">
+        <div className="flex items-center gap-3 border-b border-white/10 pb-4">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
+            <Briefcase className="h-5 w-5" />
+          </div>
+          <div>
+            <p className="text-xs font-medium text-slate-400">Portal Pemilik Armada Bus</p>
+            <h1 className="font-display text-lg font-bold text-white">{BOS_BRAND}</h1>
+          </div>
+        </div>
+
+        {token && authMe?.authenticated && !authMe.roles.isBoss ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-amber-500/40 bg-amber-950/60 p-4 space-y-2">
+              <div className="flex items-center gap-2 text-amber-300 text-xs font-bold">
+                <ShieldAlert className="h-4 w-4 shrink-0" />
+                <span>Akun Belum Terdaftar sebagai Bos Bus</span>
+              </div>
+              <p className="text-xs leading-relaxed text-amber-100/90">
+                Email <span className="font-mono font-semibold">{authMe.email}</span> belum ditautkan ke akun pemilik armada. Hubungi Administrator Pusat ({BOS_BRAND} / ADMIN.M3CAR.ID) untuk mendaftarkan email ini.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-slate-800 px-4 text-xs font-semibold text-white hover:bg-slate-700"
+            >
+              <LogOut className="h-4 w-4" />
+              <span>Ganti Akun Google</span>
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <p className="text-xs leading-relaxed text-slate-300">
+              Masuk dengan akun Google terdaftar untuk memantau saldo bus pribadi, melakukan pengisian saldo, mengelola sopir, serta memeriksa transaksi dan pendapatan armada milik Anda sendiri.
+            </p>
+            {error && (
+              <p role="alert" className="rounded-xl border border-red-500/40 bg-red-950/60 px-3.5 py-2.5 text-xs text-red-200">
+                {error}
+              </p>
+            )}
+            <button
+              type="button"
+              onClick={handleLogin}
+              className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-orange-500 px-4 text-sm font-bold text-slate-950 hover:bg-orange-400"
+            >
+              <LogIn className="h-4 w-4" />
+              <span>Masuk dengan Google ke {BOS_BRAND}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

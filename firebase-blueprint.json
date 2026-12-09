@@ -1,0 +1,732 @@
+{
+  "entities": {
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Authorized central administrator record linked to UID and verified email.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile storing non-sensitive display metadata without self-assigned role escalation.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "portalPreference": {
+          "type": "string",
+          "enum": ["bus", "bos", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "Route": {
+      "title": "Route",
+      "description": "Bidirectional M3CAR route configuration with stops, pricing, and assigned bus.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120
+        },
+        "origin": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "destination": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "stops": {
+          "type": "array",
+          "description": "Ordered stops bounded up to 20 stops"
+        },
+        "directionType": {
+          "type": "string",
+          "enum": ["outbound", "return"]
+        },
+        "pairedRouteId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "basePrice": {
+          "type": "number"
+        },
+        "busId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tripInfo": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "ledLabel": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "origin", "destination", "stops", "directionType", "active", "basePrice", "busId", "updatedAt"]
+    },
+    "BusUnit": {
+      "title": "BusUnit",
+      "description": "Operational bus unit with owner boss email and assigned conductor email.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "codeNumber": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "seatCount": {
+          "type": "number"
+        },
+        "seatLayout": {
+          "type": "string",
+          "enum": ["2-2", "2-1", "1-2"]
+        },
+        "ownerBossId": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "ownerBossEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "conductorName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "conductorEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "conductorPhone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "walletBalance": {
+          "type": "number"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "codeNumber", "seatCount", "seatLayout", "active", "updatedAt"]
+    },
+    "BossAccount": {
+      "title": "BossAccount",
+      "description": "Bus owner account linked to Google Auth email for BOS.M3CAR.ID portal.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "contact": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "companyLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "walletBalance": {
+          "type": "number"
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "ownerEmail", "walletBalance", "active", "createdAt", "updatedAt"]
+    },
+    "DriverMember": {
+      "title": "DriverMember",
+      "description": "Bus driver managed by bus owner in BOS.M3CAR.ID or central admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "busId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerBossId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "phone": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "licenseNumber": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "busId", "ownerBossId", "ownerEmail", "name", "active", "createdAt", "updatedAt"]
+    },
+    "BossTopup": {
+      "title": "BossTopup",
+      "description": "Balance top-up transaction submitted by a bus owner in BOS.M3CAR.ID.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bossId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "busId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerEmail": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 120
+        },
+        "amount": {
+          "type": "number"
+        },
+        "method": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "paid", "failed", "cancelled"]
+        },
+        "walletCredited": {
+          "type": "boolean"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "bossId", "ownerEmail", "amount", "method", "status", "createdAt"]
+    },
+    "PaymentQrConfig": {
+      "title": "PaymentQrConfig",
+      "description": "Payment QR payload managed by Admin without mutating historical ticket QRs.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "qrPayload": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 1000
+        },
+        "sourceType": {
+          "type": "string",
+          "enum": ["manual", "camera", "upload"]
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "label", "qrPayload", "sourceType", "active", "verified", "createdBy", "createdAt", "updatedAt"]
+    },
+    "BookingTransaction": {
+      "title": "BookingTransaction",
+      "description": "Order & ticket booking record where bookingCode and qrToken remain null until payment is verified PAID.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "txId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "bookingCode": {
+          "type": ["string", "null"],
+          "maxLength": 80
+        },
+        "qrToken": {
+          "type": ["string", "null"],
+          "maxLength": 1200
+        },
+        "passengerName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "whatsapp": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 24
+        },
+        "routeId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "busId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerBossEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "conductorEmail": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "date": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "departureTime": {
+          "type": "string",
+          "pattern": "^\\d{2}:\\d{2}$"
+        },
+        "seatNumbers": {
+          "type": "array",
+          "description": "Seat numbers bounded <= 20"
+        },
+        "totalPrice": {
+          "type": "number"
+        },
+        "commissionAmount": {
+          "type": "number"
+        },
+        "netBusRevenue": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["booked", "checked_in"]
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["paid", "pending", "failed", "cancelled", "recovered"]
+        },
+        "paymentProofHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "paymentVerifiedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "paymentVerifiedBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "walletCredited": {
+          "type": "boolean"
+        },
+        "archived": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "txId", "passengerName", "whatsapp", "routeId", "busId", "date", "departureTime", "seatNumbers", "totalPrice", "status", "paymentStatus", "createdAt", "updatedAt"]
+    },
+    "SystemSettings": {
+      "title": "SystemSettings",
+      "description": "Global pricing, commission, and operational booking policies controlled by Central Admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "tripAnnouncement": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "bookingEnabled": {
+          "type": "boolean"
+        },
+        "maxSeatsPerBooking": {
+          "type": "number"
+        },
+        "m3carCommissionValue": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "bookingEnabled", "maxSeatsPerBooking", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only security, configuration, QR, and transaction recovery audit log.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actor": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "enum": ["rute", "bus", "harga", "bos", "qr", "transaksi", "umum", "keamanan"]
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "actor", "category", "action", "summary", "createdAt"]
+    },
+    "BackupSnapshot": {
+      "title": "BackupSnapshot",
+      "description": "Database backup snapshot metadata stored for recovery.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "triggerType": {
+          "type": "string",
+          "enum": ["auto", "manual"]
+        },
+        "recordCounts": {
+          "type": "object"
+        },
+        "createdBy": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "triggerType", "createdBy", "createdAt"]
+    },
+    "WalletTransaction": {
+      "title": "WalletTransaction",
+      "description": "Immutable per-bus wallet ledger entry for top-ups, ticket credits, commissions, and operational deductions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "busId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "bossId": { "type": "string", "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerEmail": { "type": "string", "format": "email", "maxLength": 120 },
+        "type": {
+          "type": "string",
+          "enum": ["topup", "ticket_credit", "commission_deduction", "operational_deduction", "settlement_payout", "manual_adjustment"]
+        },
+        "direction": { "type": "string", "enum": ["credit", "debit"] },
+        "amount": { "type": "number" },
+        "balanceBefore": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "description": { "type": "string", "maxLength": 300 },
+        "actor": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "busId", "bossId", "ownerEmail", "type", "direction", "amount", "balanceBefore", "balanceAfter", "description", "actor", "createdAt"]
+    },
+    "SeatLock": {
+      "title": "SeatLock",
+      "description": "Server-only atomic seat lock document preventing concurrent double-booking.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "routeId": { "type": "string" },
+        "date": { "type": "string" },
+        "departureTime": { "type": "string" },
+        "seatNumber": { "type": "number" },
+        "orderId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "paid"] },
+        "holdExpiresAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "PublicSyncState": {
+      "title": "PublicSyncState",
+      "description": "Non-PII monotonic version counter for live Firestore snapshot synchronization across portals.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "eventType": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "BackupPayload": {
+      "title": "BackupPayload",
+      "description": "Full encrypted/admin-restricted JSON backup payload stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "payloadJson": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "TestConnection": {
+      "title": "TestConnection",
+      "description": "Readiness probe document at /test/connection.",
+      "type": "object",
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Central admin UID registry."
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profile document."
+    },
+    "/routes/{routeId}": {
+      "schema": { "$ref": "#/entities/Route" },
+      "description": "Operational bus routes configured by Central Admin."
+    },
+    "/buses/{busId}": {
+      "schema": { "$ref": "#/entities/BusUnit" },
+      "description": "Operational fleet buses linked to boss owner and assigned conductor."
+    },
+    "/bosses/{bossId}": {
+      "schema": { "$ref": "#/entities/BossAccount" },
+      "description": "Bus owner accounts and wallet balances."
+    },
+    "/drivers/{driverId}": {
+      "schema": { "$ref": "#/entities/DriverMember" },
+      "description": "Drivers managed by bus owners or admin."
+    },
+    "/boss_topups/{topupId}": {
+      "schema": { "$ref": "#/entities/BossTopup" },
+      "description": "Wallet balance top-ups by bus owners."
+    },
+    "/payment_qr/{qrId}": {
+      "schema": { "$ref": "#/entities/PaymentQrConfig" },
+      "description": "Payment QR versions and activation history."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/BookingTransaction" },
+      "description": "Ticket bookings and transactions with immutable original proof."
+    },
+    "/system_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/SystemSettings" },
+      "description": "Global operational settings and pricing rules."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin/bos/recovery audit trail."
+    },
+    "/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/BackupSnapshot" },
+      "description": "Periodic and manual backup metadata."
+    },
+    "/backup_payloads/{backupId}": {
+      "schema": { "$ref": "#/entities/BackupPayload" },
+      "description": "Admin-only full backup snapshot payloads."
+    },
+    "/wallet_transactions/{txId}": {
+      "schema": { "$ref": "#/entities/WalletTransaction" },
+      "description": "Immutable per-bus wallet balance ledger entries."
+    },
+    "/seat_locks/{lockId}": {
+      "schema": { "$ref": "#/entities/SeatLock" },
+      "description": "Server-managed atomic seat locks preventing double-booking."
+    },
+    "/public_sync/{docId}": {
+      "schema": { "$ref": "#/entities/PublicSyncState" },
+      "description": "Non-PII live version sync trigger across all portals."
+    },
+    "/test/{docId}": {
+      "schema": { "$ref": "#/entities/TestConnection" },
+      "description": "Startup Firestore connection verification endpoint."
+    }
+  }
+}
