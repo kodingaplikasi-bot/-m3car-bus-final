@@ -2191,7 +2191,7 @@ export async function handleApiRequest(
             error: 'Akses ditolak. Tiket ini milik armada bus lain yang tidak ditugaskan kepada Anda.',
           };
         }
-        if (candidate.status !== 'checked_in') {
+        { // Already-used booking rejected above.
           candidate.status = 'checked_in';
           candidate.checkedInAt = new Date().toISOString();
           appendAudit(
