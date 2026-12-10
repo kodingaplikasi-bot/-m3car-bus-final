@@ -6,7 +6,6 @@ import {
   QrCode,
   Search,
   Ticket,
-  Trash2,
   UserPlus,
   ZoomIn,
   ZoomOut,
@@ -147,13 +146,14 @@ export default function ConductorDashboard({
     });
   }, [manifest, searchTerm]);
 
-  const handleCheckIn = async (code: string) => {
+  const handleCheckIn = async (code: string, paymentMethod?:'CASH'|'TRANSFER') => {
     const trimmed = code.trim();
     if (!trimmed) {
       setNotice({ type: 'err', text: 'Masukkan Kode Tiket atau pindai QR untuk check-in.' });
       return;
     }
 
+    if(paymentMethod&&!window.confirm('Pastikan seluruh uang tiket benar-benar diterima sebelum mengesahkan '+paymentMethod+'. Lanjutkan?'))return;
     setBusyAction(true);
     setNotice(null);
     try {
@@ -163,7 +163,7 @@ export default function ConductorDashboard({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ code: trimmed }),
+        body: JSON.stringify({ code: trimmed,paymentMethod }),
       });
       const data = (await res.json()) as { booking?: BookingRecord; error?: string };
       if (!res.ok || !data.booking) {
@@ -185,33 +185,6 @@ export default function ConductorDashboard({
     }
   };
 
-  const handleReleaseSeat = async (bookingId: string, seatNumber?: number) => {
-    setBusyAction(true);
-    setNotice(null);
-    try {
-      const query = seatNumber ? `?seat=${seatNumber}` : '';
-      const res = await fetch(`/api/conductor/bookings/${encodeURIComponent(bookingId)}${query}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
-      if (!res.ok) {
-        setNotice({ type: 'err', text: data.error ?? 'Gagal mengosongkan kursi.' });
-        return;
-      }
-      setNotice({
-        type: 'ok',
-        text: seatNumber
-          ? `Kursi ${String(seatNumber).padStart(2, '0')} berhasil dikosongkan dan kembali tersedia.`
-          : `Pemesanan ${bookingId} dipindahkan ke arsip pembatalan.`,
-      });
-      await onRefresh();
-    } catch {
-      setNotice({ type: 'err', text: 'Gagal menghubungi server.' });
-    } finally {
-      setBusyAction(false);
-    }
-  };
 
   const handleWalkInBooking = async (e: FormEvent) => {
     e.preventDefault();
@@ -257,7 +230,7 @@ export default function ConductorDashboard({
       setWalkInWa('');
       setNotice({
         type: 'ok',
-        text: `Pesanan ${data.booking.id} dibuat (PENDING) untuk ${data.booking.passengerName}. Selesaikan pembayaran terlebih dahulu sebelum kode booking terbit dan masuk manifest.`,
+        text: `Booking ${data.booking.bookingCode} dibuat. Pilih CASH atau TRANSFER setelah dana diterima.`,
       });
       onOrderCreated?.(data.booking);
       await onRefresh();
@@ -384,7 +357,7 @@ export default function ConductorDashboard({
         >
           <div className="flex items-center justify-between">
             <label htmlFor="cond-qr" className="text-xs font-medium text-slate-300">
-              Verifikasi Tiket / Scan QR Penumpang
+              Masukkan kode booking / scan tiket lunas
             </label>
             <button
               type="button"
@@ -413,6 +386,7 @@ export default function ConductorDashboard({
               <span>Check-In</span>
             </button>
           </div>
+          <div className="grid grid-cols-2 gap-2">{(['CASH','TRANSFER'] as const).map(m=><button key={m} type="button" disabled={busyAction||!qrInput.trim()} onClick={()=>void handleCheckIn(qrInput,m)} className="rounded-xl bg-emerald-600 px-2 py-2 text-xs font-bold">SUDAH BAYAR - {m}</button>)}</div>
         </form>
       </div>
 
@@ -466,7 +440,7 @@ export default function ConductorDashboard({
                   Status Kursi Live ({seatCount} Kursi · {seatLayout})
                 </h3>
                 <p className="text-[11px] text-slate-400">
-                  Sentuh kursi untuk cek penumpang, check-in, atau batalkan
+                  Sentuh kursi untuk cek penumpang dan sahkan pembayaran
                 </p>
               </div>
               <div className="flex items-center gap-1 rounded-lg bg-slate-900 p-1">
@@ -652,7 +626,7 @@ export default function ConductorDashboard({
                       {inspectedDetail.booking.bookingCode || inspectedDetail.booking.id}
                     </p>
                     <p className="text-[10px] text-emerald-400 font-semibold">
-                      SUDAH BAYAR · Terverifikasi Server
+                      {inspectedDetail.booking.paymentStatus==='pending'?'BELUM BAYAR':'SUDAH BAYAR'}
                     </p>
                   </div>
                   <div>
@@ -666,7 +640,8 @@ export default function ConductorDashboard({
                 </div>
 
                 <div className="flex flex-wrap gap-2 pt-1">
-                  {inspectedDetail.booking.status !== 'checked_in' && (
+                  {inspectedDetail.booking.paymentStatus==='pending'&&(['CASH','TRANSFER'] as const).map(m=><button key={m} type="button" disabled={busyAction} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold" onClick={()=>handleCheckIn(inspectedDetail.booking!.bookingCode||'',m)}>SUDAH BAYAR - {m}</button>)}
+                  {inspectedDetail.booking.paymentStatus!=='pending' && inspectedDetail.booking.status !== 'checked_in' && (
                     <button
                       type="button"
                       disabled={busyAction}
@@ -689,17 +664,7 @@ export default function ConductorDashboard({
                     <Ticket className="h-4 w-4" />
                     <span>QR</span>
                   </button>
-                  <button
-                    type="button"
-                    disabled={busyAction}
-                    onClick={() =>
-                      handleReleaseSeat(inspectedDetail.booking!.id, inspectedSeat)
-                    }
-                    className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-red-600/20 border border-red-500/40 px-3 text-xs font-semibold text-red-300 hover:bg-red-600/35 disabled:opacity-60"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                    <span>Kosongkan</span>
-                  </button>
+
                 </div>
               </div>
             ) : (
@@ -744,7 +709,7 @@ export default function ConductorDashboard({
                 Manifest Penumpang ({filteredBookings.length})
               </h3>
               <p className="text-xs text-slate-400">
-                Hanya menampilkan pesanan berstatus PAID yang telah terverifikasi pembayaran
+                Booking belum bayar dan lunas. Pastikan dana diterima sebelum sahkan.
               </p>
             </div>
             <div className="relative w-full sm:w-64">
@@ -766,7 +731,7 @@ export default function ConductorDashboard({
               </div>
             ) : filteredBookings.length === 0 ? (
               <div className="p-8 text-center text-sm text-slate-400">
-                Belum ada penumpang terverifikasi (PAID) pada jadwal keberangkatan ini.
+                Belum ada booking pada jadwal ini.
               </div>
             ) : (
               <table className="w-full text-left text-xs">
@@ -799,7 +764,7 @@ export default function ConductorDashboard({
                         </p><p className="text-xs text-slate-300">{[b.busPoName,b.busName,b.busVehicleCode||b.busCodeNumber].filter(Boolean).join(' · ')} · {b.departureTime} WIB</p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                           <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
-                            SUDAH BAYAR
+                            {b.paymentStatus==='pending'?'BELUM BAYAR':`LUNAS${b.paymentMethod?' - '+b.paymentMethod:''}`}
                           </span>
                           <span
                             className={`text-[11px] font-semibold ${
@@ -812,7 +777,8 @@ export default function ConductorDashboard({
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1.5">
-                          {b.status !== 'checked_in' && (
+                          {b.paymentStatus==='pending'&&(['CASH','TRANSFER'] as const).map(m=><button key={m} type="button" disabled={busyAction} className="rounded-lg bg-emerald-600 px-2 py-2 text-xs font-bold" onClick={()=>handleCheckIn(b.bookingCode||'',m)}>SUDAH BAYAR - {m}</button>)}
+                          {b.paymentStatus!=='pending'&&b.status !== 'checked_in' && (
                             <button
                               type="button"
                               disabled={busyAction}
@@ -829,14 +795,7 @@ export default function ConductorDashboard({
                           >
                             QR
                           </button>
-                          <button
-                            type="button"
-                            disabled={busyAction}
-                            onClick={() => handleReleaseSeat(b.id)}
-                            className="rounded-lg bg-red-600/20 border border-red-500/40 px-2.5 py-1.5 text-[11px] font-semibold text-red-300 hover:bg-red-600/35"
-                          >
-                            Batal
-                          </button>
+
                         </div>
                       </td>
                     </tr>
@@ -857,7 +816,7 @@ export default function ConductorDashboard({
         onDecoded={(payload) => {
           setScannerOpen(false);
           setQrInput(payload);
-          void handleCheckIn(payload);
+          setQrInput(payload);
         }}
       />
     </div>

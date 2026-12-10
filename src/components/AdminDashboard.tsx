@@ -90,7 +90,6 @@ const NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboa
   { id: 'buses', label: 'Manajemen Bus', icon: Bus },
   { id: 'pricing', label: 'Manajemen Harga', icon: DollarSign },
   { id: 'bosses', label: 'Manajemen Bos Bus', icon: Users },
-  { id: 'qr', label: 'QR Top-up / Lama (Bukan Tiket Baru)', icon: QrCode },
   { id: 'transactions', label: 'Transaksi & Pemulihan', icon: Search },
   { id: 'reports', label: 'Laporan PDF', icon: FileText },
   { id: 'settings', label: 'Pengaturan Umum', icon: Settings },
@@ -3260,7 +3259,7 @@ function TransactionsRecoverySection({
                               b.paymentStatus,
                             )}`}
                           >
-                            {b.paymentStatus || 'pending'}
+                            {b.paymentStatus==='pending'?'BELUM BAYAR':b.paymentStatus==='paid'||b.paymentStatus==='recovered'?'LUNAS':b.paymentStatus}
                           </span>
                           {b.archived && (
                             <span className="inline-block rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
@@ -3268,6 +3267,7 @@ function TransactionsRecoverySection({
                             </span>
                           )}
                         </div>
+                        {b.paymentMethod&&<p className="text-xs text-slate-300">{b.paymentMethod} · Kenek: {b.paymentConductorName||b.paymentVerifiedBy} · {b.paymentVerifiedAt?new Date(b.paymentVerifiedAt).toLocaleString('id-ID',{timeZone:'Asia/Jakarta'}):'-'}</p>}
                         {b.paymentProof && (
                           <button
                             type="button"

@@ -66,7 +66,7 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
         <div className="w-full max-w-md rounded-2xl border border-amber-500/35 bg-[#111827] p-5 text-slate-100 shadow-2xl space-y-4">
           <div className="flex items-center justify-between border-b border-white/10 pb-3">
             <h2 className="font-display text-base font-bold text-white">
-              Tiket Belum Diterbitkan
+              {booking.paymentStatus==='pending'?'BOOKING BERHASIL':'STATUS BOOKING'}
             </h2>
             <button
               type="button"
@@ -76,11 +76,14 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
               <X className="h-4 w-4" />
             </button>
           </div>
-          <p className="text-xs leading-relaxed text-amber-200">
-            Status pembayaran pesanan <span className="font-mono">{booking.id}</span> saat ini:{' '}
-            <strong className="uppercase">{booking.paymentStatus}</strong>. Kode booking dan QR
-            E-Tiket hanya diterbitkan setelah pembayaran terverifikasi PAID.
-          </p>
+          <p className="font-mono text-xl font-bold text-center">{booking.bookingCode||booking.id}</p>
+          <p className="text-center text-amber-300 font-bold">{booking.paymentStatus==='pending'?'BELUM BAYAR — BAYAR DI PINTU BUS':'BOOKING HANGUS / TIDAK BERLAKU'}</p>
+          <p>{[booking.busPoName,booking.busName,booking.busVehicleCode||booking.busCodeNumber].filter(Boolean).join(' · ')}</p>
+          <p>{booking.passengerName} · {booking.route}</p>
+          <p>{formatIndonesianDate(booking.date)} · {booking.departureTime} WIB · Kursi {booking.seatNumbers.join(', ')}</p>
+          <p className="font-bold">{formatRupiah(booking.totalPrice)}</p>
+          {booking.paymentStatus==='pending'&&<p className="text-xs text-amber-200">Booking hangus kalau belum datang dan belum bayar sampai {booking.paymentHoldExpiresAt?new Date(booking.paymentHoldExpiresAt).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta',hour:'2-digit',minute:'2-digit'}).replace('.',':'):'batas kedatangan'} WIB. Tunjukkan kode kepada kenek. Belum boleh naik.</p>}
+          <button type="button" className="w-full rounded-lg border border-white/15 p-2" onClick={()=>void navigator.clipboard.writeText(booking.bookingCode||booking.id)}>Salin kode booking</button>
           <button
             type="button"
             onClick={onClose}

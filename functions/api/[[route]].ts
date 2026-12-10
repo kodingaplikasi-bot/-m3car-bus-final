@@ -1,4 +1,4 @@
-import { handleApiRequest } from '../../src/backend/apiHandler.ts';
+import { handleApiRequest, sweepExpiredPendingHolds } from '../../src/backend/apiHandler.ts';
 import {
   type AppEnv,
   getFirebaseDatabaseId,
@@ -93,4 +93,10 @@ export async function onRequest(context: CloudflareEventContext): Promise<Respon
     statusText: response.statusText,
     headers,
   });
+}
+
+export async function expireBusBookings(env:AppEnv):Promise<void>{
+ const store=getProductionStore(env);
+ if(!store)throw Error('BUS database not configured');
+ await store.withLock(async()=>{const data=await store.readState();if(await sweepExpiredPendingHolds(store,data))await store.saveState(data,{syncMeta:{eventType:'booking_cancelled'}});});
 }

@@ -68,7 +68,7 @@ export default function TicketLookupModal({
         <div className="flex items-center justify-between border-b border-white/10 pb-3">
           <div>
             <h2 id="lookup-title" className="font-display text-lg font-bold text-white">
-              Cek Tiket & Pembayaran M3CAR BUS
+              Cek Booking M3CAR BUS
             </h2>
             <p className="text-xs text-slate-400">
               Cari menggunakan Kode Booking, ID Order, atau Nomor WhatsApp
@@ -129,10 +129,10 @@ export default function TicketLookupModal({
                 <div>
                   <div className="flex items-center gap-2">
                     <p className="font-mono text-sm font-semibold text-white">
-                      {isPaid ? b.bookingCode || b.id : `Order ${b.id}`}
+                      {b.bookingCode || b.id}
                     </p>
                     <span className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${badgeColor}`}>
-                      {b.paymentStatus}
+                      {isPaid?'LUNAS':b.paymentStatus==='pending'?'BELUM BAYAR':'HANGUS'}
                     </span>
                   </div>
                   <p className="mt-0.5 text-xs font-medium text-orange-300">{b.route}</p>
@@ -153,7 +153,7 @@ export default function TicketLookupModal({
                     {isPaid
                       ? 'Buka QR'
                       : b.paymentStatus === 'pending'
-                        ? 'Lanjut Bayar'
+                        ? 'Lihat Kode'
                         : 'Detail Status'}
                   </span>
                 </div>

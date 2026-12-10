@@ -3,7 +3,7 @@ on:
   pull_request:
     branches: [main]
   push:
-    branches: ['fix/bus-firebase-sync-20261210']
+    branches: ['fix/bus-firebase-sync-20261210','fix/bus-booking-bayar-di-pintu']
   workflow_dispatch:
 permissions:
   contents: read
