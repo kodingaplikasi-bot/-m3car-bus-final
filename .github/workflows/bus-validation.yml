@@ -34,6 +34,12 @@ jobs:
           const health = await worker.fetch(new Request('https://bus.test/api/health'), env, ctx);
           assert.equal(health.status, 503);
           assert.equal((await health.json()).storageMode, 'unconfigured');
+          const wrong = { ...env, FIREBASE_PROJECT_ID: 'driver-app-7b40b', FIREBASE_DATABASE_ID: '(default)', FIREBASE_CLIENT_EMAIL:'test@example.com', FIREBASE_PRIVATE_KEY:'not-used' };
+          const isolated = await worker.fetch(new Request('https://bus.test/api/health'), wrong, ctx);
+          assert.equal(isolated.status,503);
+          assert.equal((await isolated.json()).databaseIsolated,false);
+          const wrongAuth = await worker.fetch(new Request('https://bus.test/api/auth/me'), wrong, ctx);
+          assert.equal(wrongAuth.status,503);
           const auth = await worker.fetch(new Request('https://bus.test/api/auth/me'), env, ctx);
           assert.equal(auth.status, 503);
           assert.equal(typeof (await auth.json()).error, 'string');
