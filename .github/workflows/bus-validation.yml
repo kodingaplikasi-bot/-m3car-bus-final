@@ -1,0 +1,24 @@
+name: M3CAR BUS - validation
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: ['fix/bus-firebase-sync-20261210']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: TypeScript check
+        run: npm run lint
+      - name: Build BUS
+        run: npm run build
