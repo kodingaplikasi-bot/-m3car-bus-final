@@ -4,9 +4,10 @@ import autoTable from 'jspdf-autotable';
 import { formatRupiah } from '../constants/busConfig.ts';
 import { subscribePublicSync } from '../firebase.ts';
 import type { SecondaryPaymentDestination } from '../types/bus.ts';
+import BosFleet from './VehicleFields.tsx';
 import QrScannerModal from './QrScannerModal.tsx';
 
-type Row = { id: string; code: string; paidAt: string; route: string; gross: number; commission: number; net: number };
+type Row = { busPoName?:string;busVehicleCode?:string;busPlateNumber?:string;busConductorName?:string;txId?:string;id: string; code: string; paidAt: string; route: string; gross: number; commission: number; net: number };
 type Income = { totals: { gross: number; commission: number; net: number }; scope: string; regionName: string; regionSlot: number; tokens: {remaining:number;used:number;available:number}; rows: Row[] };
 const fmtDate = (s: string) => new Date(s).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' });
 
@@ -56,12 +57,13 @@ export default function SecondaryIncome({ token, onLogout }: { token: string; on
     const total = data.rows.reduce((a,b)=>({gross:a.gross+b.gross,commission:a.commission+b.commission,net:a.net+b.net}),{gross:0,commission:0,net:0});
     doc.text('Bruto: '+formatRupiah(total.gross)+' | Komisi: '+formatRupiah(total.commission),14,36);
     doc.text('Bersih: '+formatRupiah(total.net),14,42);
-    autoTable(doc,{startY:48,head:[['Kode','Waktu bayar','Rute','Masuk','Komisi','Bersih']],body:data.rows.map(b=>[b.code,fmtDate(b.paidAt),b.route,formatRupiah(b.gross),formatRupiah(b.commission),formatRupiah(b.net)]),styles:{fontSize:8}});
+    autoTable(doc,{startY:48,head:[['Kode','Waktu bayar','Bus / Plat / Kenek','Rute','Masuk','Komisi','Bersih']],body:data.rows.map(b=>[b.code,fmtDate(b.paidAt),[b.busPoName,b.busVehicleCode,b.busPlateNumber,b.busConductorName].filter(Boolean).join(' / '),b.route,formatRupiah(b.gross),formatRupiah(b.commission),formatRupiah(b.net)]),styles:{fontSize:8}});
     doc.save('M3CAR-BUS-pemasukan-'+new Date().toISOString().slice(0,10)+'.pdf');
   };
   return <section className="flex-1 overflow-auto p-4 text-white space-y-4 bg-[#111827]">
     <header className="flex justify-between items-center gap-2"><h1 className="font-bold text-lg">Pendapatan Admin Kedua</h1><button onClick={onLogout} className="underline">Keluar</button></header>
     <p className="text-sm text-slate-300">Hanya pembayaran yang terverifikasi. Angka merupakan catatan aplikasi, bukan saldo bank.</p>
+    <BosFleet token={token}/>
     <form className="space-y-2 rounded-xl border border-slate-700 p-3" onSubmit={e=>{e.preventDefault();void savePayment();}}>
       <h2 className="font-bold">Rekening / QRIS saya</h2>
       <p className="text-xs text-slate-300">Hanya Anda yang bisa mengubah tujuan pembayaran milik Anda. Gunakan rekening atau QRIS statis resmi milik sendiri. Pesanan yang sudah dibuat tidak berubah.</p>
@@ -72,7 +74,7 @@ export default function SecondaryIncome({ token, onLogout }: { token: string; on
     {data && <><div className="rounded-xl border border-slate-700 p-3"><h2 className="font-bold">Daerah {data.regionName}</h2><p className="text-xl font-bold">Sisa Token: {data.tokens.remaining}</p><p>Terpakai: {data.tokens.used} · Tersedia untuk booking baru: {data.tokens.available}</p>{data.tokens.available===0&&<p className="text-orange-400">Booking baru ditutup. Hubungi Admin Utama untuk isi ulang.</p>}</div><div className="grid gap-2 sm:grid-cols-3">{[['Uang masuk',data.totals.gross],['Potongan komisi',data.totals.commission],['Pendapatan bersih',data.totals.net]].map(([name,value])=><div key={name} className="rounded-xl border border-slate-700 p-3"><p className="text-xs text-slate-400">{name}</p><p className="font-bold text-xl">{formatRupiah(Number(value))}</p></div>)}</div>
       <p className="text-xs text-slate-400">Cakupan: transaksi daerah Anda saja. Riwayat transaksi dan komisi tidak dapat dihapus.</p>
       <div className="flex flex-wrap gap-2"><button onClick={pdf} className="bg-orange-500 text-slate-950 font-bold rounded-lg px-3 py-2">Simpan PDF</button><button onClick={()=>void load()} className="underline">Segarkan</button></div>
-      <div className="space-y-2">{data.rows.map(b=><article key={b.id} className="rounded-lg border border-slate-700 p-3"><div className="flex justify-between gap-2"><strong>{b.code}</strong><span className="text-green-400">SUDAH BAYAR</span></div><p>{b.route}</p><p className="text-xs text-slate-400">{fmtDate(b.paidAt)}</p><p className="text-sm">Masuk {formatRupiah(b.gross)} · Komisi {formatRupiah(b.commission)}</p><div className="flex justify-between"><strong>Bersih {formatRupiah(b.net)}</strong></div></article>)}{!data.rows.length&&<p>Belum ada riwayat yang tampil.</p>}</div>
+      <div className="space-y-2">{data.rows.map(b=><article key={b.id} className="rounded-lg border border-slate-700 p-3"><div className="flex justify-between gap-2"><strong>{b.code}</strong><span className="text-green-400">SUDAH BAYAR</span></div><p>{b.busPoName||'-'} - {b.busVehicleCode||'-'} | Plat: {b.busPlateNumber||'-'}</p><p>{b.route} · Kenek: {b.busConductorName||'-'}</p><p className="text-xs text-slate-400">{fmtDate(b.paidAt)}</p><p className="text-sm">Masuk {formatRupiah(b.gross)} · Komisi {formatRupiah(b.commission)}</p><div className="flex justify-between"><strong>Bersih {formatRupiah(b.net)}</strong></div></article>)}{!data.rows.length&&<p>Belum ada riwayat yang tampil.</p>}</div>
     </>}{message&&<p role="status">{message}</p>}{!data&&!message&&<p>Memuat pemasukan...</p>}
     <QrScannerModal open={scanOpen} title="QRIS milik saya" onClose={()=>setScanOpen(false)} onDecoded={payload=>{setDestination(d=>({...d,qrPayload:payload}));setScanOpen(false);}} />
   </section>;
