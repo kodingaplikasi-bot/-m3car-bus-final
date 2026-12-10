@@ -1344,4 +1344,9 @@ export function createStoreFromEnv(env: AppEnv): StoreAdapter {
   return new MemoryStore();
 }
 
-// Keep cryptographic randomness inside request or scheduled handlers, not module initialization.
+// Lazy version tag: module initialization must never call Web Crypto.
+// Call only inside a Worker request or scheduled handler.
+let systemVersionTag: string | undefined;
+export function getSystemVersionTag(): string {
+  return (systemVersionTag ??= randomHex(2));
+}
