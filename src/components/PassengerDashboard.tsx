@@ -261,6 +261,7 @@ export default function PassengerDashboard({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           routeId: activeRoute.id,
+          busId: activeBus?.id,
           boardingStop,
           alightingStop,
           passengerName: trimmedName,
@@ -555,7 +556,7 @@ export default function PassengerDashboard({
                         : 'text-slate-300 hover:text-white'
                     }`}
                   >
-                    {r.name}
+                    {publicConfig?.buses.find(b=>b.id===r.busId)?.vehicleCode||''} {r.name}
                   </button>
                 ))}
               </div>
@@ -572,13 +573,14 @@ export default function PassengerDashboard({
                 >
                   {routes.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.name} · {formatRupiah(r.basePrice + fare.extraFee)}
+                      {publicConfig?.buses.find(b=>b.id===r.busId)?.poName||''} {publicConfig?.buses.find(b=>b.id===r.busId)?.vehicleCode||''} · {r.name} · {formatRupiah(r.basePrice + fare.extraFee)}
                     </option>
                   ))}
                 </select>
               </div>
             )}
 
+            {activeBus&&<div className="rounded-xl bg-slate-900 p-3 space-y-2"><p className="font-bold text-white">{activeBus.poName||activeBus.name} - {activeBus.vehicleCode||activeBus.codeNumber}</p><p className="text-xs text-slate-300">Plat: {activeBus.plateNumber||'-'} | {activeBus.busType||'-'} | Warna {activeBus.busColor||'-'}</p><p className="text-xs">{activeRoute.name} · {formatRupiah(fare.pricePerSeat)}</p><div className="grid grid-cols-2 gap-2">{[activeBus.frontPhoto,activeBus.rearPhoto].map((photo,i)=>photo?<figure key={i}><img src={photo} alt={i?'Foto belakang bus':'Foto depan bus'} className="w-full h-28 object-cover rounded-lg"/><figcaption className="text-xs">{i?'Belakang':'Depan'}</figcaption></figure>:null)}</div></div>}
             {/* Ordered Intermediate Stops */}
             <div>
               <p className="text-[11px] font-medium text-slate-400 mb-1">
