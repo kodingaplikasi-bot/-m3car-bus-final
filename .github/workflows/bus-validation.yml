@@ -41,3 +41,5 @@ jobs:
           assert.equal(await page.text(), 'SPA');
           console.log('Worker routing and fail-closed checks passed');
           NODE
+      - name: Test admin access and conductor assignment
+        run: npx --no-install tsx tests/bus-admin-access.test.ts
