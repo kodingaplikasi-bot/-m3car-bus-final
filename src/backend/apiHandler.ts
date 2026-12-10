@@ -3903,6 +3903,7 @@ export async function handleApiRequest(
           return { ok: false, status: 404, error: 'Transaksi / pesanan tidak ditemukan.' };
         }
 
+        if (target.commissionDebit && target.walletCredited && decision !== 'paid') return {ok:false,status:409,error:'Booking lunas tidak dapat ditandai hangus atau batal.'};
         if (decision === 'paid') {
           if(target.doorPayment && !isBookingPaymentSettled(target))return {ok:false,status:409,error:'Booking pintu bus harus disahkan kenek melalui metode CASH/TRANSFER.'};
           const code = await settleOrderAsPaid(data, target, auth.caller.email);
@@ -4098,7 +4099,10 @@ export async function handleApiRequest(
           body.paymentStatus === 'cancelled'
             ? body.paymentStatus
             : (target.commissionDebit ? target.paymentStatus : 'recovered');
-        if (nextPaymentStatus === 'paid' || nextPaymentStatus === 'recovered') {
+        if (target.commissionDebit) {
+          // Identity corrections must not reissue the ticket or release its existing seat lock.
+          if (nextPaymentStatus !== target.paymentStatus) throw new RegionQuotaError('Status booking tidak dapat diubah lewat pemulihan.');
+        } else if (nextPaymentStatus === 'paid' || nextPaymentStatus === 'recovered') {
           await settleOrderAsPaid(data, target, auth.caller.email, {
             keepRecoveredStatus: nextPaymentStatus === 'recovered',
           });

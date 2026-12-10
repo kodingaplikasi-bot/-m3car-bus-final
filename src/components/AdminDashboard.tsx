@@ -224,7 +224,7 @@ export default function AdminDashboard({
         <div className="hidden lg:flex flex-col gap-2 border-t border-white/10 p-4">
           <button
             type="button"
-            onClick={fetchOverview}
+            onClick={() => void fetchOverview()}
             disabled={loading || busy}
             className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-slate-200 hover:bg-slate-700"
           >
@@ -254,7 +254,7 @@ export default function AdminDashboard({
           <div className="flex items-center gap-2 lg:hidden">
             <button
               type="button"
-              onClick={fetchOverview}
+              onClick={() => void fetchOverview()}
               className="min-h-[36px] rounded-lg bg-slate-800 px-3 text-xs font-semibold text-slate-200"
             >
               Segarkan
