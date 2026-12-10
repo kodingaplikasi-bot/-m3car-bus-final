@@ -739,28 +739,6 @@ export default function BosDashboard({
                     </p>
 
                     <div className="flex flex-wrap gap-2">
-                      {false && data.paymentGateway?.midtransConfigured && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void handleLaunchTopupMidtrans(activeTopup.id)}
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-500"
-                        >
-                          <CreditCard className="h-3.5 w-3.5" />
-                          <span>Bayar Midtrans</span>
-                        </button>
-                      )}
-                      {activeTopup.gatewayRedirectUrl && (
-                        <a
-                          href={activeTopup.gatewayRedirectUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/50 px-3 text-xs font-semibold text-emerald-200"
-                        >
-                          <ExternalLink className="h-3.5 w-3.5" />
-                          <span>Buka Link Midtrans</span>
-                        </a>
-                      )}
                       <button
                         type="button"
                         disabled={busy}
