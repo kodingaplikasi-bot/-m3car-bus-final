@@ -62,7 +62,7 @@ export const ADMIN_EMAIL = 'kodingaplikasi@gmail.com';
 export const isFirebaseClientConfigured = Boolean(
   firebaseConfig.apiKey && firebaseConfig.authDomain && firebaseConfig.projectId && firebaseConfig.appId &&
     firebaseConfig.firestoreDatabaseId &&
-  (!import.meta.env.PROD || (firebaseConfig.projectId === 'gifted-brand-zv9wh' && firebaseConfig.firestoreDatabaseId === 'ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed')),
+  (!import.meta.env.PROD || (firebaseConfig.projectId === 'm3carbus-8c857' && firebaseConfig.firestoreDatabaseId === '(default)')),
 );
 
 const app: FirebaseApp | null = isFirebaseClientConfigured
