@@ -14,8 +14,8 @@ interface CloudflareEventContext {
   next: () => Promise<Response>;
 }
 
-const BUS_PROJECT_ID = 'gifted-brand-zv9wh';
-const BUS_DATABASE_ID = 'ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed';
+const BUS_PROJECT_ID = 'm3carbus-8c857';
+const BUS_DATABASE_ID = '(default)';
 function busDatabaseMatches(env: AppEnv): boolean {
   return getFirebaseProjectId(env) === BUS_PROJECT_ID && getFirebaseDatabaseId(env) === BUS_DATABASE_ID;
 }
