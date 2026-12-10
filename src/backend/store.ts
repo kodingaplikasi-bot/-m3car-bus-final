@@ -1344,4 +1344,4 @@ export function createStoreFromEnv(env: AppEnv): StoreAdapter {
   return new MemoryStore();
 }
 
-export const SYSTEM_VERSION_TAG = `${randomHex(2)}`;
+// Keep cryptographic randomness inside request or scheduled handlers, not module initialization.
