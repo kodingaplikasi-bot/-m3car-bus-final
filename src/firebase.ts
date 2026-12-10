@@ -57,7 +57,7 @@ const firebaseConfig = {
   ).trim(),
 };
 
-export const ADMIN_EMAIL = 'kodingapliksi@gmail.com';
+export const ADMIN_EMAIL = 'kodingaplikasi@gmail.com';
 export const isFirebaseClientConfigured = Boolean(
   firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId,
 );
