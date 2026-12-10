@@ -230,7 +230,7 @@ export default function ConductorDashboard({
       setWalkInWa('');
       setNotice({
         type: 'ok',
-        text: `Pesanan ${data.booking.id} dibuat (PENDING) untuk ${data.booking.passengerName}. Selesaikan pembayaran terlebih dahulu sebelum kode booking terbit dan masuk manifest.`,
+        text: `Booking ${data.booking.bookingCode} dibuat. Pilih CASH atau TRANSFER setelah dana diterima.`,
       });
       onOrderCreated?.(data.booking);
       await onRefresh();
