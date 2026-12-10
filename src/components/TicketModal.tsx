@@ -114,6 +114,9 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
       `Kode Booking: ${displayBookingCode}`,
       `No. Transaksi: ${booking.txId || '-'}`,
       'Status Pembayaran: SUDAH BAYAR',
+      `Bus: ${booking.busPoName||booking.busName||'-'} - ${booking.busVehicleCode||booking.busCodeNumber||'-'}`,
+      `Plat: ${booking.busPlateNumber||'-'}`,
+      `Kenek: ${booking.busConductorName||'-'}`,
       `Rute: ${routeLabel}`,
       `Pemberhentian: ${stopsText}`,
       `Tanggal: ${formatIndonesianDate(booking.date)}`,
@@ -137,13 +140,13 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
     if (!qrDataUrl) return;
     const canvas = document.createElement('canvas');
     canvas.width = 720;
-    canvas.height = 980;
+    canvas.height = 1140;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     // Background card
     ctx.fillStyle = '#0F172A';
-    ctx.fillRect(0, 0, 720, 980);
+    ctx.fillRect(0, 0, 720, 1140);
 
     // Header band
     ctx.fillStyle = '#F97316';
@@ -178,6 +181,9 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
     const rows: Array<[string, string]> = [
       ['Penumpang', booking.passengerName],
       ['WhatsApp', booking.whatsapp],
+      ['Bus', `${booking.busPoName||booking.busName||'-'} - ${booking.busVehicleCode||booking.busCodeNumber||'-'}`],
+      ['Plat',booking.busPlateNumber||'-'],
+      ['Kenek',booking.busConductorName||'-'],
       ['Rute', routeLabel],
       ['Tanggal', formatIndonesianDate(booking.date)],
       ['Keberangkatan', `${booking.departureTime} WIB`],
@@ -282,6 +288,7 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
 
           {/* Trip & Passenger Info */}
           <div className="space-y-2.5 text-sm">
+            <p className="font-semibold text-white">Bus: {booking.busPoName||booking.busName||'-'} - {booking.busVehicleCode||booking.busCodeNumber||'-'}</p><p>Plat: {booking.busPlateNumber||'-'} · Kenek: {booking.busConductorName||'-'}</p>
             <div className="flex justify-between gap-4">
               <span className="text-slate-400">Rute</span>
               <span className="font-semibold text-white text-right">{routeLabel}</span>
