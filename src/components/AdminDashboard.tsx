@@ -43,7 +43,6 @@ import {
 import {
   fetchBookingsFromFirestoreForRecovery,
   subscribePublicSync,
-  syncAdminOverviewToFirestore,
 } from '../firebase.ts';
 import {
   downloadFinancialPdf,
@@ -3769,10 +3768,12 @@ function AuditSecuritySection({
     setSyncingCloud(true);
     onToast(null);
     try {
-      await syncAdminOverviewToFirestore(overview);
+      const check = await fetch('/api/admin/overview', { headers: { Authorization: `Bearer ${token}` }, cache: 'no-store' });
+      if (!check.ok) throw new Error('Gagal membaca database server.');
+      await check.json();
       onToast({
         type: 'ok',
-        text: 'Seluruh rute, bus, bos, QR pembayaran, pengaturan, dan transaksi berhasil disinkronkan ke Cloud Firestore.',
+        text: 'Koneksi database Cloud Firestore terverifikasi. Data server adalah sumber resmi; salinan lama tidak ditulis kembali.',
       });
     } catch {
       onToast({
