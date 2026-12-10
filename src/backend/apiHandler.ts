@@ -494,7 +494,7 @@ function validStaticQris(payload: string): boolean {
 }
 
 function getActivePaymentQr(store: StoreData): PaymentQrConfig | null {
-  return store.paymentQrHistory.find((q) => q.active && q.verified) ?? null;
+  return store.paymentQrHistory.find((q) => q.active && q.verified && q.id !== 'qr-m3car-default' && validStaticQris(q.qrPayload)) ?? null;
 }
 
 function validateDate(date: unknown): string | null {
@@ -2020,20 +2020,9 @@ export async function handleApiRequest(
           }
 
           if (isSuccess) {
-            const newlyCredited = settleTopupAsPaid(data, topup, verifierLabel, {
-              gatewayTransactionId:
-                typeof body.transaction_id === 'string' ? body.transaction_id : undefined,
-              gatewayStatus: rawStatus,
-            });
-            if (newlyCredited) {
-              appendAudit(
-                data,
-                verifierLabel,
-                'bos',
-                'WEBHOOK_TOPUP_PAID',
-                `Webhook mengesahkan top-up ${topup.id} sebesar Rp${topup.amount.toLocaleString('id-ID')} dan menambah saldo armada.`,
-              );
-            }
+            // Gateway confirmation is evidence only; only Admin Pusat may credit a BOS wallet.
+            topup.gatewayTransactionId = typeof body.transaction_id === 'string' ? body.transaction_id : topup.gatewayTransactionId;
+            topup.gatewayStatus = rawStatus;
           } else if ((isCancelled || isFailed) && !topup.walletCredited) {
             topup.status = isCancelled ? 'cancelled' : 'failed';
             topup.failureReason = `Webhook gateway: ${rawStatus.toUpperCase()}`;
@@ -2499,17 +2488,9 @@ export async function handleApiRequest(
                 (txStatus === 'settlement' || (txStatus === 'capture' && fraudOk)) &&
                 grossAmt === item.amount
               ) {
-                settleTopupAsPaid(data, item, 'Midtrans Gateway API', {
-                  gatewayTransactionId: gwData.transaction_id,
-                  gatewayStatus: txStatus,
-                });
-                appendAudit(
-                  data,
-                  'Midtrans Gateway API',
-                  'bos',
-                  'TOPUP_PAID_GATEWAY',
-                  `Top-up ${item.id} sebesar Rp${item.amount.toLocaleString('id-ID')} diverifikasi PAID via Midtrans.`,
-                );
+                item.gatewayTransactionId = gwData.transaction_id;
+                item.gatewayStatus = txStatus;
+                // Keep PENDING until BOS submits proof and Admin Pusat approves.
                 await saveWithSync(store, data, { eventType: 'config_updated' });
               } else if (
                 txStatus === 'deny' ||
@@ -2560,6 +2541,8 @@ export async function handleApiRequest(
       if (!proofImageDataUrl) {
         return jsonResponse({ error: 'Unggah bukti pembayaran berupa gambar.' }, 400);
       }
+      // Keep proof + metadata within the Firestore document size limit.
+      if (proofImageDataUrl.length > 880000) return jsonResponse({error:'Gambar bukti terlalu besar. Gunakan gambar maksimal 640 KB.'},400);
       const verifiedImg = await verifyImageProofDataUrl(proofImageDataUrl);
       if (!verifiedImg.ok) return jsonResponse({ error: verifiedImg.error }, 400);
 
@@ -3674,6 +3657,7 @@ export async function handleApiRequest(
         if (decision === 'paid') {
           if (topup.walletCredited) return {ok:true,data:buildAdminOverview(data,env)};
           if (topup.status !== 'pending') return {ok:false,status:409,error:'Hanya top-up PENDING yang dapat disahkan.'};
+          if (!topup.proofSubmittedAt || !topup.proofHash || !topup.proofDataUrl || !topup.payerReference) return {ok:false,status:409,error:'BOS wajib mengirim bukti pembayaran sebelum Admin Pusat menyetujui saldo.'};
           settleTopupAsPaid(data, topup, auth.caller.email);
           appendAudit(
             data,
@@ -3734,8 +3718,8 @@ export async function handleApiRequest(
       const verified = body.verified === true;
       const activateImmediately = body.activateImmediately === true && verified;
 
-      if (label.length < 2 || qrPayload.length < 4) {
-        return jsonResponse({ error: 'Label QR dan isi data QR wajib diisi.' }, 400);
+      if (label.length < 2 || qrPayload.length > 1000 || !validStaticQris(qrPayload)) {
+        return jsonResponse({ error: 'Masukkan label dan QRIS statis resmi yang valid (tanpa nominal tetap). QR tiket bukan QRIS pembayaran.' }, 400);
       }
 
       const overview = await store.withLock(async () => {
@@ -3793,7 +3777,7 @@ export async function handleApiRequest(
           qr.label = body.label.trim().slice(0, 80);
         }
         if (typeof body.active === 'boolean') {
-          if (body.active && !qr.verified) {
+          if (body.active && (!qr.verified || qr.id === 'qr-m3car-default' || !validStaticQris(qr.qrPayload))) {
             return {
               ok: false,
               status: 400,

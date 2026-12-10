@@ -373,6 +373,8 @@ function OverviewSection({
   overview: AdminOverviewResponse;
   onOpenTicket: (b: BookingRecord) => void;
 }) {
+  const pendingCommission = overview.allTransactions.filter(b => b.paymentStatus === 'pending' && b.commissionDebit && !b.commissionDebit.refunded).reduce((sum,b) => sum + (b.commissionDebit?.amount ?? 0),0);
+  const fleetBalance = overview.buses.reduce((sum,b) => sum + (b.walletBalance ?? 0),0);
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
@@ -386,21 +388,21 @@ function OverviewSection({
           </p>
         </div>
         <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
-          <p className="text-xs text-slate-400">Pendapatan Komisi M3CAR</p>
+          <p className="text-xs text-slate-400">Total Komisi Terpotong M3CAR</p>
           <p className="mt-1 font-display text-2xl font-bold text-orange-400 tabular-nums">
-            {formatRupiah(overview.totals.commissionTotal)}
+            {formatRupiah(overview.totals.commissionTotal + pendingCommission)}
           </p>
           <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
-            Komisi tiket lunas · {overview.pricing.m3carCommissionType === 'percent'
+            Komisi lunas {formatRupiah(overview.totals.commissionTotal)} · {overview.pricing.m3carCommissionType === 'percent'
               ? `Tarif komisi ${overview.pricing.m3carCommissionValue}%`
               : `Komisi tetap ${formatRupiah(overview.pricing.m3carCommissionValue)}/kursi`}
           </p>
-          <p className="text-[11px] text-amber-300">Komisi booking belum bayar ditahan: {formatRupiah(overview.allTransactions.filter(b => !b.archived && b.paymentStatus === 'pending' && b.commissionDebit && !b.commissionDebit.refunded).reduce((sum,b) => sum + (b.commissionDebit?.amount ?? 0),0))}</p>
+          <p className="text-[11px] text-amber-300">Potongan otomatis booking belum bayar: {formatRupiah(pendingCommission)} (dikembalikan jika hangus)</p>
         </div>
         <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
-          <p className="text-xs text-slate-400">Saldo Bersih Bos Bus</p>
+          <p className="text-xs text-slate-400">Saldo Top-up Armada BOS</p>
           <p className="mt-1 font-display text-2xl font-bold text-emerald-400 tabular-nums">
-            {formatRupiah(overview.totals.netBossBalance)}
+            {formatRupiah(fleetBalance)}
           </p>
           <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
             {overview.bosses.filter((b) => b.active).length} akun bos aktif
@@ -425,7 +427,7 @@ function OverviewSection({
               Transaksi Tiket Terbaru ({overview.recentBookings.length})
             </h2>
             <p className="text-xs text-slate-400">
-              Kode booking hanya diterbitkan setelah status pembayaran PAID diverifikasi server
+              Kode booking tersedia sejak reservasi. Komisi dipotong sekali; tiket belum bayar bukan pendapatan penjualan.
             </p>
           </div>
         </div>
@@ -2144,13 +2146,12 @@ function BossesSection({
                       <p className="text-[10px] font-mono text-slate-400">
                         {t.payerReference ? `Ref: ${t.payerReference}` : t.note || '-'}
                       </p>
-                      {t.proofDataUrl && (
-                        <img
-                          src={t.proofDataUrl}
-                          alt={`Bukti ${t.id}`}
-                          className="mt-1 h-12 w-12 rounded border border-white/15 object-cover"
-                        />
-                      )}
+                      {t.proofDataUrl ? (
+                        <details className="mt-2">
+                          <summary className="cursor-pointer text-orange-300 font-bold">Lihat bukti bayar</summary>
+                          <img src={t.proofDataUrl} alt={`Bukti ${t.id}`} className="mt-2 w-72 max-w-none rounded border border-white/15 object-contain" />
+                        </details>
+                      ) : <p className="text-amber-300">Belum kirim bukti</p>}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono font-bold text-emerald-400 tabular-nums whitespace-nowrap">
                       {formatRupiah(t.amount)}
@@ -2173,7 +2174,7 @@ function BossesSection({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            disabled={busy}
+                            disabled={busy || !t.proofDataUrl || !t.proofSubmittedAt || !t.payerReference}
                             onClick={() => {
                               if (!window.confirm('Pastikan dana ' + formatRupiah(t.amount) + ' benar-benar diterima untuk top-up ' + t.id + '. Sahkan saldo?')) return;
                               void onMutate(
@@ -2183,7 +2184,7 @@ function BossesSection({
                                 `Top-up ${t.id} disetujui (PAID) dan saldo bus ditambah.`,
                               );
                             }}
-                            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-bold text-white hover:bg-emerald-500"
+                            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-bold text-white hover:bg-emerald-500 disabled:opacity-40"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
                             <span>Setujui PAID</span>
@@ -2616,11 +2617,11 @@ function QrManagementSection({
     };
   }, [qrPayload]);
 
-  const handleTestVerifyQr = async () => {
+  const handleTestVerifyQr = async (): Promise<boolean> => {
     const trimmed = qrPayload.trim();
     if (trimmed.length < 4) {
       onToast({ type: 'err', text: 'Masukkan atau pindai isi QR pembayaran terlebih dahulu.' });
-      return;
+      return false;
     }
     try {
       const canvas = document.createElement('canvas');
@@ -2632,16 +2633,18 @@ function QrManagementSection({
       if (!decoded || decoded.data !== trimmed) {
         setVerifiedPayload(null);
         onToast({ type: 'err', text: 'Pengujian gagal: QR tidak terbaca identik saat dipindai ulang.' });
-        return;
+        return false;
       }
       setVerifiedPayload(decoded.data);
       onToast({
         type: 'ok',
         text: `Pengujian QR berhasil! Kode terbaca valid (${decoded.data.length} karakter) dan siap diaktifkan.`,
       });
+      return true;
     } catch {
       setVerifiedPayload(null);
       onToast({ type: 'err', text: 'Gagal menguji QR pembayaran.' });
+      return false;
     }
   };
 
@@ -2651,14 +2654,9 @@ function QrManagementSection({
       onToast({ type: 'err', text: 'Label QR dan isi data QR wajib diisi.' });
       return;
     }
-    const isVerified = verifiedPayload === trimmed;
-    if (activateImmediately && !isVerified) {
-      onToast({
-        type: 'err',
-        text: 'Tekan "Uji QR Sebelum Dipakai" terlebih dahulu agar QR baru terverifikasi sebelum diaktifkan.',
-      });
-      return;
-    }
+    const isVerified = verifiedPayload === trimmed || (activateImmediately && await handleTestVerifyQr());
+    if (activateImmediately && !isVerified) return;
+    if (activateImmediately && !window.confirm('Pastikan QRIS ini milik rekening/merchant resmi Admin Pusat. Aktifkan untuk top-up BOS?')) return;
     const ok = await onMutate(
       '/api/admin/payment-qr',
       'POST',
@@ -2688,7 +2686,7 @@ function QrManagementSection({
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
             <div>
               <h2 className="font-display text-base font-bold text-white">
-                Tambah / Ganti QR Pembayaran Resmi
+                Tambah / Ganti QRIS Top-up BOS
               </h2>
               <p className="text-xs text-slate-400">
                 Mendukung input manual, scan kamera HP, atau unggah gambar QRIS/QR
@@ -2750,7 +2748,7 @@ function QrManagementSection({
                 <div className="space-y-2 text-xs flex-1">
                   <p className="font-semibold text-white">Pratinjau QR Pembayaran Baru</p>
                   <p className="text-slate-400 leading-relaxed">
-                    Uji keterbacaan QR sebelum diaktifkan. QR lama pada tiket penumpang tidak akan berubah.
+                    Uji keterbacaan QR dan pastikan nama merchant/rekening penerima resmi sebelum diaktifkan.
                   </p>
                   {verifiedPayload === qrPayload.trim() ? (
                     <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
@@ -2782,11 +2780,11 @@ function QrManagementSection({
               </button>
               <button
                 type="button"
-                disabled={busy || verifiedPayload !== qrPayload.trim()}
+                disabled={busy || label.trim().length < 2 || qrPayload.trim().length < 4}
                 onClick={() => handleSaveQr(true)}
                 className="min-h-[42px] rounded-xl bg-orange-500 px-3 text-xs font-bold text-slate-950 hover:bg-orange-400 disabled:opacity-50"
               >
-                Aktifkan untuk Transaksi Baru
+                Uji & Aktifkan QRIS BOS
               </button>
             </div>
           </div>
@@ -2799,7 +2797,7 @@ function QrManagementSection({
               Status QR Pembayaran Aktif Saat Ini
             </h2>
             <p className="text-xs text-slate-400">
-              Otomatis tampil di BUS.M3CAR.ID untuk transaksi berikutnya. Tiket QR penumpang lama tetap valid permanen.
+              QRIS ini tampil untuk pembayaran isi saldo BOS Armada. Tidak mengubah QR booking penumpang.
             </p>
           </div>
 

@@ -213,7 +213,7 @@ export default function BosDashboard({
       }
       setToast({
         type: 'ok',
-        text: `Permintaan isi saldo ${json.createdTopup?.id || ''} dibuat (status PENDING). Selesaikan pembayaran Midtrans atau unggah bukti transfer agar saldo bertambah.`,
+        text: `Permintaan isi saldo ${json.createdTopup?.id || ''} dibuat (status PENDING). Bayar melalui QRIS resmi lalu unggah bukti. Saldo bertambah hanya setelah disetujui Admin Pusat.`,
       });
     } catch {
       setToast({ type: 'err', text: 'Gagal menghubungi server.' });
@@ -328,8 +328,8 @@ export default function BosDashboard({
       setToast({ type: 'err', text: 'Format bukti transfer harus PNG, JPG, atau WebP.' });
       return;
     }
-    if (file.size > 2 * 1024 * 1024) {
-      setToast({ type: 'err', text: 'Ukuran gambar maksimal 2 MB.' });
+    if (file.size > 640 * 1024) {
+      setToast({ type: 'err', text: 'Ukuran gambar maksimal 640 KB. Kompres atau potong gambar bukti tanpa menghilangkan rincian transaksi.' });
       return;
     }
     const reader = new FileReader();
@@ -616,6 +616,7 @@ export default function BosDashboard({
               <p className="mt-1 text-[11px] text-slate-400">
                 {data.topups.filter((t) => t.status === 'paid').length} top-up terverifikasi
               </p>
+              <p className="text-[11px] text-amber-300">Komisi booking belum bayar sudah terpotong: {formatRupiah(data.bookings.filter(b => b.paymentStatus === 'pending' && b.commissionDebit && !b.commissionDebit.refunded).reduce((sum,b) => sum + (b.commissionDebit?.amount ?? 0),0))}</p>
             </div>
             <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
               <p className="text-xs text-slate-400">Pendapatan Bersih Tiket</p>
@@ -738,7 +739,7 @@ export default function BosDashboard({
                     </p>
 
                     <div className="flex flex-wrap gap-2">
-                      {data.paymentGateway?.midtransConfigured && (
+                      {false && data.paymentGateway?.midtransConfigured && (
                         <button
                           type="button"
                           disabled={busy}
@@ -771,6 +772,7 @@ export default function BosDashboard({
                       </button>
                     </div>
 
+                    {!data.activePaymentQr && <p className="text-amber-300">QRIS resmi Admin Pusat belum aktif. Jangan transfer sebelum Admin mengaktifkan QRIS resmi.</p>}
                     {data.activePaymentQr && qrDataUrl && (
                       <div className="flex items-center gap-3 rounded-lg bg-slate-900/90 p-2.5">
                         <div className="rounded-lg bg-white p-1.5 shrink-0">

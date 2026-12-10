@@ -256,6 +256,12 @@ console.log('PASS: two seats per WhatsApp, two tokens per paid two-seat booking,
    const t=await centralCall('/api/bos/topup','POST',CENTRAL_ADMIN_EMAIL,{busId:cb.id,amount:250000,method:'QRIS M3CAR'});assert.equal(t.status,201);const id=(await t.json()).createdTopup.id;
    assert.equal((await centralStore.readState()).buses[0].walletBalance,i*250000);
    assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',outsider,{decision:'paid'})).status,403);
+   assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,409);
+   // Synthetic image header fixture, never used as real transaction evidence.
+   const png=new Uint8Array(80);png.set([137,80,78,71,13,10,26,10]);png[79]=i+1;
+   const proof='data:image/png;base64,'+Buffer.from(png).toString('base64');
+   assert.equal((await centralCall('/api/bos/topups/'+id+'/submit-proof','POST',CENTRAL_ADMIN_EMAIL,{payerReference:'TEST-RRN-'+i,proofImageDataUrl:proof,channel:'QRIS'})).status,200);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,i*250000);
    assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,200);
    assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,200);
    assert.equal((await centralStore.readState()).buses[0].walletBalance,(i+1)*250000);
@@ -281,3 +287,15 @@ console.log('PASS: two seats per WhatsApp, two tokens per paid two-seat booking,
    assert.equal((await centralStore.readState()).bosses[0].walletBalance,494500);
  }finally{Date.now=originalNow;}
  console.log('PASS: central fallback, two verified top-ups, pending order sync, prepaid commission and automatic refund');
+
+ // QRIS Pusat: no demo QR in BOS; only central admin can replace it.
+ assert.equal((await (await centralCall('/api/bos/overview','GET',CENTRAL_ADMIN_EMAIL)).json()).activePaymentQr,null);
+ const payloadBase='00020101021153033605802ID6304';
+ let crc=0xffff;
+ for(const ch of new TextEncoder().encode(payloadBase)){crc^=ch<<8;for(let j=0;j<8;j++)crc=((crc&0x8000)?(crc<<1)^0x1021:crc<<1)&0xffff;}
+ const qrPayload=payloadBase+crc.toString(16).padStart(4,'0').toUpperCase();
+ assert.equal((await centralCall('/api/admin/payment-qr','POST',outsider,{label:'QRIS Test',qrPayload,verified:true,activateImmediately:true})).status,403);
+ assert.equal((await centralCall('/api/admin/payment-qr','POST',CENTRAL_ADMIN_EMAIL,{label:'QRIS Test',qrPayload:'BADQR',verified:true,activateImmediately:true})).status,400);
+ assert.equal((await centralCall('/api/admin/payment-qr','POST',CENTRAL_ADMIN_EMAIL,{label:'QRIS Test',qrPayload,verified:true,activateImmediately:true})).status,201);
+ assert.equal((await (await centralCall('/api/bos/overview','GET',CENTRAL_ADMIN_EMAIL)).json()).activePaymentQr.qrPayload,qrPayload);
+ console.log('PASS: verified proof required, official QRIS replacement and BOS synchronization');
