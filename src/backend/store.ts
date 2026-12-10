@@ -812,6 +812,12 @@ export class FirestoreRestStore implements StoreAdapter {
     return true;
   }
 
+  async checkConnection(): Promise<boolean> {
+    const token = await this.getToken();
+    const response = await fetch(this.docsBaseUrl+'/system_settings?pageSize=1', {headers:{Authorization:'Bearer '+token}});
+    return response.ok;
+  }
+
   private async getToken(): Promise<string> {
     return getGoogleAccessToken(this.clientEmail, this.privateKey);
   }
