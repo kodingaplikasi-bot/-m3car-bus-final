@@ -83,5 +83,5 @@ Masuk ke **Cloudflare Pages Project → Settings → Environment variables** (Pr
 ## 6. Verifikasi Pasca-Deploy
 
 1. Buka `https://<domain-anda>/api/health`: pastikan respons JSON mengembalikan `"ok": true` dan `"storageMode": "firestore"`.
-2. Buka `/admin` dan login dengan email Administrator Pusat (`kodingapliksi@gmail.com`) untuk memeriksa status gateway, QRIS aktif, serta data armada.
+2. Buka `/admin` dan login dengan email Administrator Pusat (`kodingaplikasi@gmail.com`) untuk memeriksa status gateway, QRIS aktif, serta data armada.
 3. Buka `/bos` dengan email pemilik bus terdaftar untuk menguji pengajuan top-up, bukti transfer, pemotongan saldo, dan manajemen sopir/jadwal.
