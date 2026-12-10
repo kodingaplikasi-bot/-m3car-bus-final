@@ -1,3 +1,4 @@
+
 import type {
   BossAccount,
   BusUnit,
@@ -16,7 +17,7 @@ import type {
 export const BUS_BRAND = 'M3CAR BUS';
 export const BOS_BRAND = 'BOS.M3CAR.ID';
 export const ADMIN_BRAND = 'ADMIN.M3CAR.ID';
-export const CENTRAL_ADMIN_EMAIL = 'kodingapliksi@gmail.com';
+export const CENTRAL_ADMIN_EMAIL = 'kodingaplikasi@gmail.com';
 export const DEFAULT_ROUTE_ID: RouteDirectionId = 'labuan-kalideres';
 export const BUS_ROUTE = 'Labuan – Kalideres';
 export const BUS_ROUTE_ARROW = 'Labuan → Kalideres';
@@ -82,7 +83,7 @@ export const DEFAULT_BOSSES: BossAccount[] = [
   {
     id: 'boss-01',
     name: 'H. Rahmat Mulyadi',
-    ownerEmail: 'kodingapliksi@gmail.com',
+    ownerEmail: 'kodingaplikasi@gmail.com',
     contact: '081199887766',
     companyLabel: 'Armada Banten Eksekutif',
     walletBalance: 0,
@@ -106,9 +107,9 @@ export const DEFAULT_BUSES: BusUnit[] = [
     seatLayout: '2-2',
     schedules: DEFAULT_SCHEDULES.map((s) => ({ ...s })),
     ownerBossId: 'boss-01',
-    ownerBossEmail: 'kodingapliksi@gmail.com',
+    ownerBossEmail: 'kodingaplikasi@gmail.com',
     conductorName: 'Hendra Wijaya',
-    conductorEmail: 'kodingapliksi@gmail.com',
+    conductorEmail: 'kodingaplikasi@gmail.com',
     conductorPhone: '081280001122',
     walletBalance: 0,
     active: true,
@@ -120,7 +121,7 @@ export const DEFAULT_DRIVERS: DriverMember[] = [
     id: 'drv-01',
     busId: 'bus-m3car-01',
     ownerBossId: 'boss-01',
-    ownerEmail: 'kodingapliksi@gmail.com',
+    ownerEmail: 'kodingaplikasi@gmail.com',
     name: 'Dedi Kurniawan',
     phone: '081377889900',
     licenseNumber: 'SIM-B1-882910',
@@ -138,7 +139,7 @@ export const DEFAULT_PAYMENT_QR: PaymentQrConfig = {
   active: true,
   verified: true,
   createdAt: '2026-01-01T00:00:00.000Z',
-  createdBy: 'kodingapliksi@gmail.com',
+  createdBy: 'kodingaplikasi@gmail.com',
   activatedAt: '2026-01-01T00:00:00.000Z',
 };
 
