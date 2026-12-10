@@ -1,4 +1,4 @@
-import { onRequest } from '../functions/api/[[route]].ts';
+import { onRequest, expireBusBookings } from '../functions/api/[[route]].ts';
 import type { AppEnv } from './backend/env.ts';
 
 interface WorkerEnv extends AppEnv {
@@ -6,6 +6,7 @@ interface WorkerEnv extends AppEnv {
 }
 
 export default {
+  scheduled(_event:unknown,env:WorkerEnv,ctx:{waitUntil(promise:Promise<unknown>):void}){ctx.waitUntil(expireBusBookings(env));},
   async fetch(request: Request, env: WorkerEnv, ctx: { waitUntil(promise: Promise<unknown>): void }): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === '/api' || path.startsWith('/api/')) {
