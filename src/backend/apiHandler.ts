@@ -612,7 +612,7 @@ function buildConductorManifest(
     .filter(
       (b) =>
         !b.archived &&
-        b.routeId === route.id &&
+        b.routeId === route.id && b.busId===bus?.id &&
         b.date === date &&
         b.departureTime === departureTime &&
         (isBookingPaymentSettled(b) || (b.doorPayment && b.paymentStatus==='pending' && isSeatOccupiedByBooking(b))),
@@ -1804,136 +1804,6 @@ export async function handleApiRequest(
     if (method === 'POST' && submitProofMatch) {
       return jsonResponse({error:'M3CAR BUS hanya menerima pembayaran di pintu bus. Upload bukti tidak tersedia.'},410);
     }
-    if (method === 'POST' && submitProofMatch && false) {
-      const targetId = decodeURIComponent(submitProofMatch[1]).trim().toUpperCase();
-      const body = await parseJsonBody(request);
-      const payerReference =
-        typeof body.payerReference === 'string' ? body.payerReference.trim() : '';
-      const channel =
-        typeof body.channel === 'string' && body.channel.trim()
-          ? body.channel.trim().slice(0, 60)
-          : 'QRIS M3CAR';
-      const claimedAmount = Math.round(Number(body.claimedAmount) || 0);
-      const proofImageDataUrl =
-        typeof body.proofImageDataUrl === 'string' ? body.proofImageDataUrl.trim() : '';
-
-      if (payerReference.length < 6 || payerReference.length > 64) {
-        return jsonResponse(
-          { error: 'Nomor referensi transfer / RRN wajib diisi (6-64 karakter).' },
-          400,
-        );
-      }
-      if (!/^[a-zA-Z0-9._:/\-\s]+$/.test(payerReference)) {
-        return jsonResponse({ error: 'Format nomor referensi tidak valid.' }, 400);
-      }
-      if (!proofImageDataUrl) {
-        return jsonResponse({ error: 'Gambar bukti pembayaran wajib diunggah.' }, 400);
-      }
-
-      const verifiedImg = await verifyImageProofDataUrl(proofImageDataUrl);
-      if (!verifiedImg.ok) {
-        return jsonResponse({ error: verifiedImg.error }, 400);
-      }
-
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; booking: BookingRecord }
-      >(async () => {
-        const data = await store.readState();
-        const order = data.bookings.find((b) => !b.archived && b.id.toUpperCase() === targetId);
-        if (!order) return { ok: false, status: 404, error: 'Pesanan tidak ditemukan.' };
-        if (order.paymentStatus === 'paid' || order.paymentStatus === 'recovered') {
-          return { ok: false, status: 409, error: 'Pesanan ini sudah terverifikasi lunas (PAID).' };
-        }
-        if (order.paymentStatus !== 'pending') {
-          return {
-            ok: false,
-            status: 400,
-            error: `Pesanan sudah berstatus ${order.paymentStatus.toUpperCase()} dan tidak dapat menerima bukti pembayaran.`,
-          };
-        }
-        if (claimedAmount !== order.totalPrice) {
-          return {
-            ok: false,
-            status: 400,
-            error: `Nominal bukti (${claimedAmount}) tidak cocok dengan total tagihan server (${order.totalPrice}).`,
-          };
-        }
-
-        const normalizedRef = payerReference.toLowerCase();
-        const duplicateBookingRef = data.bookings.find(
-          (b) =>
-            b.id !== order.id &&
-            b.paymentProof &&
-            b.paymentProof.payerReference.trim().toLowerCase() === normalizedRef,
-        );
-        const duplicateTopupRef = data.bossTopups.find(
-          (t) => t.payerReference && t.payerReference.trim().toLowerCase() === normalizedRef,
-        );
-        if (duplicateBookingRef || duplicateTopupRef) {
-          return {
-            ok: false,
-            status: 409,
-            error:
-              'Nomor referensi pembayaran sudah pernah digunakan pada transaksi lain (indikasi duplikasi bukti).',
-          };
-        }
-
-        const duplicateBookingHash = data.bookings.find(
-          (b) =>
-            b.id !== order.id &&
-            b.paymentProof &&
-            b.paymentProof.proofHash === verifiedImg.proofHash,
-        );
-        const duplicateTopupHash = data.bossTopups.find(
-          (t) => t.proofHash && t.proofHash === verifiedImg.proofHash,
-        );
-        if (duplicateBookingHash || duplicateTopupHash) {
-          return {
-            ok: false,
-            status: 409,
-            error:
-              'File gambar bukti pembayaran ini sudah pernah dikirim pada transaksi lain (duplikat ditolak).',
-          };
-        }
-
-        order.paymentProof = {
-          proofHash: verifiedImg.proofHash,
-          payerReference,
-          claimedAmount,
-          channel,
-          mimeType: verifiedImg.mimeType,
-          submittedAt: new Date().toISOString(),
-          dataUrl: proofImageDataUrl,
-        };
-        order.bookingCode = null;
-        order.qrToken = null;
-        order.paymentStatus = 'pending';
-
-        appendAudit(
-          data,
-          order.passengerName,
-          'transaksi',
-          'KIRIM_BUKTI_BAYAR',
-          `Bukti bayar order ${order.id} (Ref: ${payerReference}, ${channel}) dikirim untuk verifikasi Admin/Server.`,
-        );
-        await saveWithSync(store, data, {
-          eventType: 'payment_proof_submitted',
-          routeId: order.routeId,
-          date: order.date,
-          departureTime: order.departureTime,
-        });
-        return { ok: true, booking: sanitizePublicBooking(order) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse({
-        ok: true,
-        booking: outcome.booking,
-        message:
-          'Bukti pembayaran berhasil dikirim. Menunggu verifikasi server/Admin sebelum Kode Booking diterbitkan.',
-      });
-    }
-
     const cancelPayMatch = /^\/api\/payments\/([^/]+)\/cancel$/.exec(path);
     if (method === 'POST' && cancelPayMatch) {
       const targetId = decodeURIComponent(cancelPayMatch[1]).trim().toUpperCase();
