@@ -187,8 +187,10 @@ assert.deepEqual(identityAfter.pricing,identityBefore.pricing);
 const pub=await (await identityCall('/api/config/public','GET')).json();
 assert.equal(pub.buses.find((b:any)=>b.id===identityBus.id)?.vehicleCode,'AP.128');
 assert.equal((await identityCall('/api/bos/fleet','POST',secondary,{})).status,404);
-const newSchedule=[{time:'08:45',label:'08:45 WIB',active:true}];
+// Exercise a real schedule edit rather than a no-op on the approved bootstrap schedule.
+const newSchedule=[{time:'08:46',label:'08:46 WIB',active:true}];
 assert.equal((await identityCall(identityPath,'PUT',CENTRAL_ADMIN_EMAIL,{schedules:newSchedule})).status,200);
 const scheduleState=await identityStore.readState();
-assert.ok(scheduleState.routes.filter(r=>r.busId===identityBus.id).every(r=>r.schedules.some(s=>s.time==='08:45')));
+assert.ok(scheduleState.routes.filter(r=>r.busId===identityBus.id).every(r=>r.schedules.some(s=>s.time==='08:46')));
+assert.equal((await identityCall(identityPath,'PUT',CENTRAL_ADMIN_EMAIL,{schedules:[{time:'08:45',label:'08:45 WIB',active:true}]})).status,200);
 console.log('PASS: simple PO identity, primary-only editing, departure schedule and unchanged pricing');
