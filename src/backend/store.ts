@@ -76,6 +76,8 @@ export interface SeatLockReleaseParams {
   orderId?: string;
 }
 
+import { planRegionPurge, scrubRegionBackup, bookingIdentifiers } from './regionPurge.ts';
+
 export interface SecondaryAdmin {
   email: string;
   regionSlot?: number;
@@ -109,7 +111,10 @@ function applyQuotaChanges(q: RegionQuota, before: BookingRecord | undefined, af
   }
 }
 
+export interface PurgeResult { bookings:number; ledger:number; topups:number; backups:number; tokenRefills:number }
 export interface StoreAdapter {
+  purgeRegion(email:string,slot:number):Promise<PurgeResult>;
+  getPurgedIdentifiers():Promise<Set<string>>;
   getRegionQuota(email: string): Promise<RegionQuota>;
   addRegionTokens(email: string, amount: number, requestId: string, actor: string): Promise<void>;
   getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null>;
@@ -139,7 +144,7 @@ export interface StoreAdapter {
     orderId: string;
   }): Promise<void>;
   releaseSeatLocks(params: SeatLockReleaseParams): Promise<void>;
-  saveBackupPayload(backupId: string, jsonText: string): Promise<void>;
+  saveBackupPayload(backupId: string, jsonText: string, snapshot?:StoreData): Promise<void>;
   readBackupPayload(backupId: string): Promise<string | null>;
 }
 
@@ -391,10 +396,37 @@ export class MemoryStore implements StoreAdapter {
   private secondaryAdmins = new Map<string, SecondaryAdmin>();
   private quotas = new Map<string, RegionQuota>();
   private tokenRefills = new Set<string>();
+  private purgedIdentifiers = new Set<string>();
+  private purgedRefills = new Set<string>();
+  private revision = 0;
+  private stateRevisions = new WeakMap<StoreData,number>();
+  async getPurgedIdentifiers(){return new Set(this.purgedIdentifiers);}
+  async purgeRegion(email:string,slot:number):Promise<PurgeResult>{
+    const next=cleanPlain(this.data);
+    const plan=planRegionPurge(next,email,slot);
+    const backups=new Map<string,string>();
+    const identifiers=new Set(plan.identifiers);
+    for(const [id,raw] of this.backupPayloads){
+      const b=scrubRegionBackup(raw,email,slot);backups.set(id,b.payload);
+      for(const key of b.plan.identifiers)identifiers.add(key);
+      const meta=next.backups.find(m=>m.id===id);if(meta)meta.recordCounts.bookings=b.bookingCount;
+    }
+    const hashes=await Promise.all([...identifiers].map(id=>sha256Hex(id)));
+    const refillKeys=[...this.tokenRefills].filter(k=>k.startsWith(email+':'));
+    const refillHashes=await Promise.all(refillKeys.map(k=>sha256Hex(k)));
+    for(const [key,lock] of this.seatLocks)if(identifiers.has(lock.orderId.toUpperCase()))this.seatLocks.delete(key);
+    this.data=next;this.backupPayloads=backups;
+    this.quotas.delete(email);
+    for(const key of refillKeys)this.tokenRefills.delete(key);
+    for(const hash of hashes)this.purgedIdentifiers.add(hash);
+    for(const hash of refillHashes)this.purgedRefills.add(hash);
+    this.revision++;
+    return {bookings:plan.bookings,ledger:plan.ledger,topups:plan.topups,backups:backups.size,tokenRefills:refillKeys.length};
+  }
   async getRegionQuota(email: string) { return quotaFrom(this.quotas.get(email) as unknown as Record<string,unknown>); }
   async addRegionTokens(email: string, amount: number, requestId: string, _actor: string) {
     const key = email + ':' + requestId;
-    if (this.tokenRefills.has(key)) return;
+    if (this.tokenRefills.has(key) || this.purgedRefills.has(await sha256Hex(key))) return;
     const q = await this.getRegionQuota(email);
     if (!Number.isSafeInteger(amount) || amount < 1 || q.remaining + amount > 1000000) throw new RegionQuotaError('Jumlah token tidak valid.');
     q.remaining += amount; this.quotas.set(email,q); this.tokenRefills.add(key);
@@ -427,7 +459,7 @@ export class MemoryStore implements StoreAdapter {
   }
 
   async readState(): Promise<StoreData> {
-    return JSON.parse(JSON.stringify(this.data)) as StoreData;
+    const data=JSON.parse(JSON.stringify(this.data)) as StoreData;this.stateRevisions.set(data,this.revision);return data;
   }
 
   async saveState(
@@ -437,6 +469,8 @@ export class MemoryStore implements StoreAdapter {
       deletedDocs?: Array<{ collection: string; id: string }>;
     },
   ): Promise<void> {
+    if(this.stateRevisions.get(next)!==this.revision)throw new RegionQuotaError('Data telah berubah; muat ulang.');
+    for(const b of next.bookings)if((await Promise.all(bookingIdentifiers(b).map(k=>sha256Hex(k)))).some(k=>this.purgedIdentifiers.has(k)))throw new RegionQuotaError('Transaksi yang dihapus tidak dapat dipulihkan.');
     const quotaUpdates = new Map<string, RegionQuota>();
     for (const b of next.bookings) {
       if (!b.secondaryPaymentEmail) continue;
@@ -446,6 +480,7 @@ export class MemoryStore implements StoreAdapter {
       applyQuotaChanges(q,old,b); quotaUpdates.set(b.secondaryPaymentEmail,q);
     }
     this.data = JSON.parse(JSON.stringify(next)) as StoreData;
+    this.revision++;this.stateRevisions.set(next,this.revision);
     for (const [email,q] of quotaUpdates) this.quotas.set(email,q);
     if (options?.syncMeta) {
       for (const listener of this.syncListeners) {
@@ -531,7 +566,8 @@ export class MemoryStore implements StoreAdapter {
     }
   }
 
-  async saveBackupPayload(backupId: string, jsonText: string): Promise<void> {
+  async saveBackupPayload(backupId: string, jsonText: string,snapshot?:StoreData): Promise<void> {
+    if(snapshot&&this.stateRevisions.get(snapshot)!==this.revision)throw new RegionQuotaError('Snapshot kedaluwarsa.');
     this.backupPayloads.set(backupId, jsonText);
   }
 
@@ -646,6 +682,7 @@ export class FirestoreRestStore implements StoreAdapter {
   private lockChain: Promise<void> = Promise.resolve();
   private lastKnownDocs = new Map<string, string>();
   private bookingBaselines = new WeakMap<StoreData, Map<string, BookingRecord>>();
+  private stateFences = new WeakMap<StoreData,FsDocument|null>();
   private syncVersionCounter = 0;
 
   constructor(env: AppEnv) {
@@ -711,12 +748,55 @@ export class FirestoreRestStore implements StoreAdapter {
   }
   async addRegionTokens(email:string,amount:number,requestId:string,actor:string):Promise<void> {
     const token=await this.getToken(), id=await sha256Hex(email), logId=await sha256Hex(email+':'+requestId);
-    const [old,log]=await Promise.all([this.readVersioned('bus_region_tokens',id,token),this.readVersioned('bus_token_refills',logId,token)]);
-    if(log)return;
+    const [old,log,marker,fence]=await Promise.all([this.readVersioned('bus_region_tokens',id,token),this.readVersioned('bus_token_refills',logId,token),this.readVersioned('bus_purge_markers',id,token),this.readVersioned('bus_state_fence','global',token)]);
+    const oldRefills=fromFsFields(marker?.fields).refills;
+    if(log||(Array.isArray(oldRefills)&&oldRefills.includes(logId)))return;
     const q=quotaFrom(fromFsFields(old?.fields));
     if(!Number.isSafeInteger(amount)||amount<1||q.remaining+amount>1000000)throw new RegionQuotaError('Jumlah token tidak valid.');
     q.remaining+=amount;
-    await this.commitWrites([this.versionedWrite('bus_region_tokens',id,{...q,email},old),this.versionedWrite('bus_token_refills',logId,{email,amount,actor,createdAt:new Date().toISOString()},null)],token);
+    await this.commitWrites([this.versionedWrite('bus_region_tokens',id,{...q,email},old),this.versionedWrite('bus_token_refills',logId,{email,amount,actor,createdAt:new Date().toISOString()},null),this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence)],token);
+  }
+  async getPurgedIdentifiers():Promise<Set<string>>{
+    const rows=await this.listCollection('bus_purge_markers',await this.getToken());
+    return new Set(rows.flatMap(r=>Array.isArray(r.identifiers)?r.identifiers.filter((h):h is string=>typeof h==='string'):[]));
+  }
+  async purgeRegion(email:string,slot:number):Promise<PurgeResult>{
+    const token=await this.getToken(),id=await sha256Hex(email);
+    const data=await this.readState(),fence=this.stateFences.get(data)??null;
+    const plan=planRegionPurge(data,email,slot);
+    const [backupRows,refillRows,locks,marker,quota]=await Promise.all([
+      this.listCollection('backup_payloads',token,true),this.listCollection('bus_token_refills',token,true),
+      this.listCollection('seat_locks',token,true),this.readVersioned('bus_purge_markers',id,token),this.readVersioned('bus_region_tokens',id,token),
+    ]);
+    const identifiers=new Set(plan.identifiers);
+    const writes:Array<Record<string,unknown>>=plan.deletes.map(d=>({delete:this.docResourceName(d.collection,d.id)}));
+    for(const busId of plan.buses)writes.push({update:{name:this.docResourceName('buses',busId),fields:toFsFields({walletBalance:0})},updateMask:{fieldPaths:['walletBalance']},currentDocument:{exists:true}});
+    for(const bossId of plan.bosses)writes.push({update:{name:this.docResourceName('bosses',bossId),fields:toFsFields({walletBalance:0})},updateMask:{fieldPaths:['walletBalance']},currentDocument:{exists:true}});
+    for(const row of backupRows){
+      if(typeof row.payloadJson!=='string'||typeof row.__docId!=='string')throw new RegionQuotaError('Cadangan tidak dapat dibaca; tidak ada data dihapus.');
+      const b=scrubRegionBackup(row.payloadJson,email,slot);
+      for(const key of b.plan.identifiers)identifiers.add(key);
+      if(b.payload!==row.payloadJson){
+        writes.push({update:{name:this.docResourceName('backup_payloads',row.__docId),fields:toFsFields({payloadJson:b.payload})},updateMask:{fieldPaths:['payloadJson']},currentDocument:{exists:true}});
+        const meta=data.backups.find(m=>m.id===row.__docId);
+        if(meta)writes.push({update:{name:this.docResourceName('backups',meta.id),fields:toFsFields({recordCounts:{...meta.recordCounts,bookings:b.bookingCount}})},updateMask:{fieldPaths:['recordCounts']},currentDocument:{exists:true}});
+      }
+    }
+    for(const lock of locks)if(typeof lock.orderId==='string'&&identifiers.has(lock.orderId.toUpperCase()))writes.push({delete:this.docResourceName('seat_locks',String(lock.__docId))});
+    const refills=refillRows.filter(r=>r.email===email);
+    for(const r of refills)writes.push({delete:this.docResourceName('bus_token_refills',String(r.__docId))});
+    if(quota)writes.push({delete:this.docResourceName('bus_region_tokens',id)});
+    const prior=fromFsFields(marker?.fields);
+    const hashes=[...new Set([...(Array.isArray(prior.identifiers)?prior.identifiers:[]),...await Promise.all([...identifiers].map(k=>sha256Hex(k)))])];
+    const refillHashes=[...new Set([...(Array.isArray(prior.refills)?prior.refills:[]),...refills.map(r=>String(r.__docId))])];
+    if(hashes.length+refillHashes.length>10000)throw new RegionQuotaError('Batas penanda penghapusan tercapai; tidak ada data dihapus.');
+    writes.push(this.versionedWrite('bus_purge_markers',id,{identifiers:hashes,refills:refillHashes},marker));
+    writes.push(this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence));
+    writes.push({update:{name:this.docResourceName('public_sync','state'),fields:toFsFields({id:'state',version:Date.now(),lastEvent:'region_purged',updatedAt:new Date().toISOString()})}});
+    if(writes.length>400)throw new RegionQuotaError('Penghapusan melebihi 400 operasi atomik; tidak ada data dihapus.');
+    await this.commitWrites(writes,token);
+    this.lastKnownDocs.clear();
+    return {bookings:plan.bookings,ledger:plan.ledger,topups:plan.topups,backups:backupRows.length,tokenRefills:refills.length};
   }
   async assignConductor(busId: string, email: string, actor: string): Promise<boolean> {
     const token = await this.getToken();
@@ -740,7 +820,7 @@ export class FirestoreRestStore implements StoreAdapter {
     return `${this.dbRootPath}/documents/${collection}/${safeDocId(docId)}`;
   }
 
-  private async listCollection(collection: string, token: string): Promise<Array<Record<string, unknown>>> {
+  private async listCollection(collection: string, token: string, includeDocId=false): Promise<Array<Record<string, unknown>>> {
     const results: Array<Record<string, unknown>> = [];
     let pageToken = '';
     do {
@@ -760,7 +840,7 @@ export class FirestoreRestStore implements StoreAdapter {
         const rawId = d.name?.split('/').pop() || '';
         const cacheKey = `${collection}/${rawId}`;
         this.lastKnownDocs.set(cacheKey, JSON.stringify(parsed));
-        results.push(parsed);
+        results.push(includeDocId?{...parsed,__docId:rawId}:parsed);
       }
       pageToken = json.nextPageToken || '';
     } while (pageToken);
@@ -820,6 +900,7 @@ export class FirestoreRestStore implements StoreAdapter {
 
   async readState(): Promise<StoreData> {
     const token = await this.getToken();
+    const fence=await this.readVersioned('bus_state_fence','global',token);
     const [
       routesRaw,
       busesRaw,
@@ -859,6 +940,7 @@ export class FirestoreRestStore implements StoreAdapter {
 
     if (isFreshDatabase) {
       const bootstrap = createCleanBootstrapStore();
+      this.stateFences.set(bootstrap,fence);
       await this.saveState(bootstrap, {
         syncMeta: { eventType: 'bootstrap_initialized' },
       });
@@ -921,6 +1003,9 @@ export class FirestoreRestStore implements StoreAdapter {
       generalSettings: { ...DEFAULT_GENERAL_SETTINGS, ...generalSettings },
     });
 
+    const afterFence=await this.readVersioned('bus_state_fence','global',token);
+    if(afterFence?.updateTime!==fence?.updateTime)throw new RegionQuotaError('Data berubah saat dibaca; coba lagi.');
+    this.stateFences.set(hydrated,fence);
     this.bookingBaselines.set(hydrated,new Map(hydrated.bookings.map(b=>[b.id,cleanPlain(b)])));
     return hydrated;
   }
@@ -959,7 +1044,11 @@ export class FirestoreRestStore implements StoreAdapter {
     const token = await this.getToken();
     const writes: Array<Record<string, unknown>> = [];
     const nextCacheEntries = new Map<string, string>();
+    if(!this.stateFences.has(next))throw new RegionQuotaError('Snapshot tidak sah; muat ulang.');
+    const fence=this.stateFences.get(next)??null;
     const baseline=this.bookingBaselines.get(next) ?? new Map<string,BookingRecord>();
+    const purged=await this.getPurgedIdentifiers();
+    for(const b of next.bookings)if(!baseline.has(b.id)&&(await Promise.all(bookingIdentifiers(b).map(k=>sha256Hex(k)))).some(k=>purged.has(k)))throw new RegionQuotaError('Transaksi yang dihapus tidak dapat dipulihkan.');
     const quotaUpdates=new Map<string,{id:string,old:FsDocument|null,q:RegionQuota}>();
     for(const b of next.bookings){
       if(!b.secondaryPaymentEmail)continue;
@@ -1047,8 +1136,10 @@ export class FirestoreRestStore implements StoreAdapter {
       });
     }
 
-    if(quotaUpdates.size && writes.length>400)throw new RegionQuotaError('Transaksi token terlalu besar; operasi dibatalkan tanpa perubahan.');
+    writes.push(this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence));
+    if(writes.length>400)throw new RegionQuotaError('Operasi terlalu besar untuk commit atomik; tidak ada data diubah.');
     await this.commitWrites(writes, token);
+    this.stateFences.set(next,await this.readVersioned('bus_state_fence','global',token));
     this.bookingBaselines.set(next,new Map(next.bookings.map(b=>[b.id,cleanPlain(b)])));
     for (const [k, v] of nextCacheEntries.entries()) {
       this.lastKnownDocs.set(k, v);
@@ -1216,8 +1307,10 @@ export class FirestoreRestStore implements StoreAdapter {
     await this.commitWrites(writes, token).catch(() => undefined);
   }
 
-  async saveBackupPayload(backupId: string, jsonText: string): Promise<void> {
+  async saveBackupPayload(backupId: string, jsonText: string,snapshot?:StoreData): Promise<void> {
     const token = await this.getToken();
+    if(!snapshot||!this.stateFences.has(snapshot))throw new RegionQuotaError('Snapshot tidak sah.');
+    const fence=this.stateFences.get(snapshot)??null;
     const docId = safeDocId(backupId);
     await this.commitWrites(
       [
@@ -1231,9 +1324,11 @@ export class FirestoreRestStore implements StoreAdapter {
             }),
           },
         },
+        this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence),
       ],
       token,
     );
+    this.stateFences.set(snapshot,await this.readVersioned('bus_state_fence','global',token));
   }
 
   async readBackupPayload(backupId: string): Promise<string | null> {
