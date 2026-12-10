@@ -3021,7 +3021,7 @@ export async function handleApiRequest(
 
     // BUS administration: primary controls operations; secondary sees income only.
     // Never promote a delegated administrator to the existing financial/full-admin role.
-    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor' || path === '/api/admin/access/income' || path === '/api/admin/access/income/hide' || path === '/api/admin/access/payment' || path === '/api/admin/access/tokens' || path === '/api/admin/access/purge-preview') {
+    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor' || path === '/api/admin/access/income' || path === '/api/admin/access/income/hide' || path === '/api/admin/access/payment' || path === '/api/admin/access/tokens' || path === '/api/admin/access/purge-preview' || path === '/api/admin/access/purge') {
       const caller = await resolveCaller(request, env, options);
       if (!caller?.emailVerified) return jsonResponse({ error: 'Login Google terverifikasi wajib.' }, 401);
       const primary = caller.isAdmin && caller.emailLower === CENTRAL_ADMIN_EMAIL.toLowerCase();
@@ -3102,7 +3102,16 @@ export async function handleApiRequest(
         const bookings=data.bookings.filter(b=>(b.secondaryPaymentEmail||b.ownerBossEmail||'').trim().toLowerCase()===email&&(!b.regionSlot||b.regionSlot===admin.regionSlot));
         const ids=new Set(bookings.map(b=>b.id));
         const wallet=data.walletTransactions.filter(w=>w.ownerEmail.trim().toLowerCase()===email||(w.referenceId&&ids.has(w.referenceId)));
-        return jsonResponse({regionName:admin.regionName,bookings:bookings.length,paid:bookings.filter(isBookingPaymentSettled).length,pending:bookings.filter(b=>b.paymentStatus==='pending').length,ledger:wallet.length,backupCount:data.backups.length,canDelete:false,reason:'Penghapusan fisik memerlukan verifikasi isolasi, rekonsiliasi saldo, dan pembersihan cadangan. Tidak ada data yang dihapus.'});
+        return jsonResponse({regionName:admin.regionName,bookings:bookings.length,paid:bookings.filter(isBookingPaymentSettled).length,pending:bookings.filter(b=>b.paymentStatus==='pending').length,ledger:wallet.length,backupCount:data.backups.length,canDelete:true,reason:'Penghapusan membatalkan semua tiket daerah, menghapus riwayat dan mengosongkan saldo/token. Tidak mengubah rekening atau pendaftaran.'});
+      }
+      if (method === 'PUT' && path === '/api/admin/access/purge') {
+        const body=await parseJsonBody(request);
+        const email=typeof body.email==='string'?body.email.trim().toLowerCase():'';
+        const admin=await store.getSecondaryAdmin(email);
+        if(!admin?.regionSlot)return jsonResponse({error:'Daerah tidak ditemukan.'},404);
+        if(body.confirmation!==`HAPUS DAERAH ${admin.regionSlot}`||Number(body.regionSlot)!==admin.regionSlot)return jsonResponse({error:'Konfirmasi penghapusan tidak cocok.'},400);
+        const result=await store.withLock(()=>store.purgeRegion(email,admin.regionSlot!));
+        return jsonResponse({ok:true,...result,regionName:admin.regionName});
       }
       if (method === 'PUT' && path === '/api/admin/access/conductor') {
         const body = await parseJsonBody(request);
@@ -4261,8 +4270,9 @@ export async function handleApiRequest(
       const outcome = await store.withLock(async () => {
         const data = await store.readState();
         let restoredCount = 0;
-
+        const purged=await store.getPurgedIdentifiers();
         for (const item of incomingList) {
+          if((await Promise.all([item.id,item.txId,item.bookingCode].filter((x):x is string=>typeof x==='string'&&!!x).map(x=>sha256Hex(x.trim().toUpperCase())))).some(x=>purged.has(x)))continue;
           if (!item.id || !item.passengerName || !item.routeId || !item.date) continue;
           const existing = data.bookings.find((b) => b.id === item.id);
           if (!existing) {
@@ -4514,7 +4524,7 @@ export async function handleApiRequest(
             drivers: data.drivers.length,
           },
         };
-        await store.saveBackupPayload(id, JSON.stringify({ meta, snapshot: data }, null, 2));
+        await store.saveBackupPayload(id, JSON.stringify({ meta, snapshot: data }, null, 2),data);
         data.backups.unshift(meta);
         if (data.backups.length > 25) data.backups = data.backups.slice(0, 25);
         appendAudit(
