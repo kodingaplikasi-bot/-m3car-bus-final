@@ -2980,15 +2980,44 @@ export async function handleApiRequest(
       return jsonResponse(result.data);
     }
 
-    // Delegated BUS administration: primary manages administrators; both may assign conductors.
+    // BUS administration: primary controls operations; secondary sees income only.
     // Never promote a delegated administrator to the existing financial/full-admin role.
-    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor') {
+    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor' || path === '/api/admin/access/income' || path === '/api/admin/access/income/hide') {
       const caller = await resolveCaller(request, env, options);
       if (!caller?.emailVerified) return jsonResponse({ error: 'Login Google terverifikasi wajib.' }, 401);
       const primary = caller.isAdmin && caller.emailLower === CENTRAL_ADMIN_EMAIL.toLowerCase();
-      const secondary = !primary && (await store.getSecondaryAdmin(caller.emailLower))?.active === true;
+      const secondaryRecord = primary ? null : await store.getSecondaryAdmin(caller.emailLower);
+      const secondary = secondaryRecord?.active === true;
       if (!primary && !secondary) return jsonResponse({ error: 'Akses admin BUS ditolak.' }, 403);
       const validEmail = (email: string) => email.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+      if (path === '/api/admin/access/income' || path === '/api/admin/access/income/hide') {
+        if (!secondary) return jsonResponse({ error: 'Halaman ini khusus Admin Kedua.' }, 403);
+        const data = await store.readState();
+        // Revenue is limited to the booking's recorded owner email unless the primary
+        // explicitly grants visibility of all BUS income. Never return customer PII.
+        const eligible = data.bookings.filter(b => isBookingPaymentSettled(b) &&
+          (secondaryRecord?.allBusIncome === true || (b.ownerBossEmail || '').trim().toLowerCase() === caller.emailLower));
+        const hidden = new Set(await store.listHiddenIncome(caller.emailLower));
+        if (method === 'GET' && path === '/api/admin/access/income') {
+          const rows = eligible.map(b => ({
+            id: b.id, code: b.bookingCode, paidAt: b.paymentVerifiedAt || b.createdAt,
+            route: b.route, gross: b.totalPrice, commission: b.commissionAmount ?? 0,
+            net: b.netBusRevenue ?? b.totalPrice - (b.commissionAmount ?? 0),
+          }));
+          const totals = rows.reduce((t, b) => ({ gross: t.gross + b.gross, commission: t.commission + b.commission, net: t.net + b.net }), { gross: 0, commission: 0, net: 0 });
+          return jsonResponse({ totals, scope: secondaryRecord?.allBusIncome ? 'all_bus' : 'own_email', rows: rows.filter(b => !hidden.has(b.id)).sort((a,b) => b.paidAt.localeCompare(a.paidAt)) });
+        }
+        if (method === 'PUT' && path === '/api/admin/access/income/hide') {
+          const body = await parseJsonBody(request);
+          const ids = Array.isArray(body.ids) ? [...new Set(body.ids.filter((id): id is string => typeof id === 'string'))] : [];
+          const allowed = new Set(eligible.map(b => b.id));
+          if (!ids.length || ids.length > 200 || ids.some(id => !allowed.has(id))) return jsonResponse({ error: 'Riwayat tidak valid atau di luar akses.' }, 400);
+          await store.hideIncome(caller.emailLower, ids);
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
+      }
+      if (!primary) return jsonResponse({ error: 'Kendali BUS hanya untuk Admin Utama.' }, 403);
       if (method === 'GET' && path === '/api/admin/access') {
         const data = await store.readState();
         return jsonResponse({ primary, admins: primary ? await store.listSecondaryAdmins() : [],
@@ -3000,7 +3029,8 @@ export async function handleApiRequest(
         const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
         if (!validEmail(email) || email === CENTRAL_ADMIN_EMAIL.toLowerCase() || typeof body.active !== 'boolean')
           return jsonResponse({ error: 'Email Admin Kedua atau status tidak valid.' }, 400);
-        await store.setSecondaryAdmin({ email, active: body.active, updatedBy: caller.email, updatedAt: new Date().toISOString() });
+        const previous = await store.getSecondaryAdmin(email);
+        await store.setSecondaryAdmin({ email, active: body.active, allBusIncome: typeof body.allBusIncome === 'boolean' ? body.allBusIncome : previous?.allBusIncome === true, updatedBy: caller.email, updatedAt: new Date().toISOString() });
         return jsonResponse({ ok: true });
       }
       if (method === 'PUT' && path === '/api/admin/access/conductor') {
