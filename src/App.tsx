@@ -42,21 +42,45 @@ type BusPortalRole = 'penumpang' | 'kondektur';
 
 function resolvePortalMode(): PortalMode {
   if (typeof window === 'undefined') return 'bus';
+
   const host = window.location.hostname.toLowerCase();
   const path = window.location.pathname.toLowerCase();
-  if (host.startsWith('admin.') || path === '/admin' || path.startsWith('/admin/')) {
+  const hash = window.location.hash.toLowerCase();
+
+  // Admin Pusat boleh diakses melalui:
+  // admin.m3car.id
+  // /admin
+  // /#admin
+  if (
+    host.startsWith('admin.') ||
+    path === '/admin' ||
+    path.startsWith('/admin/') ||
+    hash === '#admin'
+  ) {
     return 'admin';
   }
-  if (host.startsWith('bos.') || path === '/bos' || path.startsWith('/bos/')) {
+
+  // Portal BOS kekal seperti asal.
+  if (
+    host.startsWith('bos.') ||
+    path === '/bos' ||
+    path.startsWith('/bos/')
+  ) {
     return 'bos';
   }
+
+  // Semua laluan lain kekal sebagai portal BUS/Penumpang.
   return 'bus';
 }
 
 function resolveBusRole(): BusPortalRole {
   if (typeof window === 'undefined') return 'penumpang';
+
   const path = window.location.pathname.toLowerCase();
-  return path === '/kondektur' || path.startsWith('/kondektur/') ? 'kondektur' : 'penumpang';
+
+  return path === '/kondektur' || path.startsWith('/kondektur/')
+    ? 'kondektur'
+    : 'penumpang';
 }
 
 interface AuthenticatedConductorViewProps {
@@ -158,33 +182,48 @@ export default function App() {
   const [activePendingOrder, setActivePendingOrder] = useState<BookingRecord | null>(null);
   const [lookupOpen, setLookupOpen] = useState<boolean>(false);
 
+  // Kemas kini portal apabila pengguna menggunakan Back/Forward
+  // atau apabila bahagian hash URL berubah.
   useEffect(() => {
-    const onPopState = () => {
+    const onLocationChange = () => {
       setPortalMode(resolvePortalMode());
       setBusRole(resolveBusRole());
     };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+
+    window.addEventListener('popstate', onLocationChange);
+    window.addEventListener('hashchange', onLocationChange);
+
+    return () => {
+      window.removeEventListener('popstate', onLocationChange);
+      window.removeEventListener('hashchange', onLocationChange);
+    };
   }, []);
 
   const navigatePortal = useCallback((target: PortalMode) => {
-    const targetPath = target === 'admin' ? '/admin' : target === 'bos' ? '/bos' : '/';
-    if (window.location.pathname !== targetPath) {
+    const targetPath =
+      target === 'admin' ? '/admin' : target === 'bos' ? '/bos' : '/';
+
+    if (window.location.pathname !== targetPath || window.location.hash) {
       window.history.pushState({}, '', targetPath);
     }
+
     setPortalMode(target);
+    setBusRole('penumpang');
   }, []);
 
   const fetchPublicConfig = useCallback(async () => {
     try {
       const res = await fetch('/api/config/public');
       if (!res.ok) return;
+
       const cfg = (await res.json()) as PublicSystemConfig;
       setPublicConfig(cfg);
+
       if (cfg.routes.length > 0) {
         setRouteId((prev) => {
           const validRoute = cfg.routes.find((r) => r.id === prev) ?? cfg.routes[0];
           const activeSchedules = validRoute.schedules.filter((s) => s.active);
+
           if (activeSchedules.length > 0) {
             setDepartureTime((prevTime) =>
               activeSchedules.some((s) => s.time === prevTime)
@@ -192,6 +231,7 @@ export default function App() {
                 : activeSchedules[0].time,
             );
           }
+
           return validRoute.id;
         });
       }
@@ -203,8 +243,10 @@ export default function App() {
   const handleRouteChange = useCallback(
     (nextRouteId: RouteDirectionId) => {
       setRouteId(nextRouteId);
+
       const targetRoute = publicConfig?.routes.find((r) => r.id === nextRouteId);
       const activeSchedules = targetRoute?.schedules.filter((s) => s.active) ?? [];
+
       if (activeSchedules.length > 0) {
         setDepartureTime((prevTime) =>
           activeSchedules.some((s) => s.time === prevTime)
@@ -223,10 +265,13 @@ export default function App() {
 
   const fetchSeats = useCallback(async () => {
     setLoadingSeats(true);
+
     try {
       const params = new URLSearchParams({ routeId, date, time: departureTime });
       const res = await fetch(`/api/seats?${params.toString()}`);
+
       if (!res.ok) return;
+
       const data = (await res.json()) as SeatsSnapshotResponse;
       setSeats(data.seats);
       setAvailableCount(data.availableCount);
@@ -240,16 +285,24 @@ export default function App() {
   const fetchManifest = useCallback(
     async (tok: string) => {
       if (!tok) return;
+
       setLoadingManifest(true);
+
       try {
         const params = new URLSearchParams({ routeId, date, time: departureTime });
+
         const res = await fetch(`/api/conductor/manifest?${params.toString()}`, {
           headers: { Authorization: `Bearer ${tok}` },
         });
+
         if (!res.ok) return;
+
         const data = (await res.json()) as ConductorManifestResponse;
         setManifest(data);
-        setSeats(data.seats.map((s) => ({ seatNumber: s.seatNumber, status: s.status })));
+        setSeats(data.seats.map((s) => ({
+          seatNumber: s.seatNumber,
+          status: s.status,
+        })));
         setAvailableCount(data.stats.availableCount);
       } catch (err) {
         console.error('Failed to load conductor manifest:', err);
@@ -271,14 +324,17 @@ export default function App() {
     }
   }, [portalMode, fetchSeats]);
 
-  // Real-time Firestore public_sync + visibility-aware polling (Cloudflare Pages compatible)
+  // Real-time Firestore public_sync + visibility-aware polling
+  // (Cloudflare Pages compatible)
   useEffect(() => {
     const refreshLiveViews = (eventType?: string) => {
       if (eventType === 'config_updated') {
         void fetchPublicConfig();
       }
+
       if (portalMode === 'bus') {
         void fetchSeats();
+
         if (busRole === 'kondektur' && conductorToken) {
           void fetchManifest(conductorToken);
         }
@@ -292,6 +348,7 @@ export default function App() {
     const intervalId = setInterval(() => {
       if (document.visibilityState === 'visible' && portalMode === 'bus') {
         void fetchSeats();
+
         if (busRole === 'kondektur' && conductorToken) {
           void fetchManifest(conductorToken);
         }
@@ -303,6 +360,7 @@ export default function App() {
         refreshLiveViews('config_updated');
       }
     };
+
     window.addEventListener('focus', onVisibilityOrFocus);
 
     return () => {
@@ -310,7 +368,14 @@ export default function App() {
       clearInterval(intervalId);
       window.removeEventListener('focus', onVisibilityOrFocus);
     };
-  }, [portalMode, busRole, conductorToken, fetchPublicConfig, fetchSeats, fetchManifest]);
+  }, [
+    portalMode,
+    busRole,
+    conductorToken,
+    fetchPublicConfig,
+    fetchSeats,
+    fetchManifest,
+  ]);
 
   const handleBookingSuccess = (booking: BookingRecord) => {
     if (isSettledBooking(booking)) {
@@ -320,7 +385,9 @@ export default function App() {
       setActiveTicket(null);
       setActivePendingOrder(booking);
     }
+
     fetchSeats();
+
     if (busRole === 'kondektur' && conductorToken) {
       fetchManifest(conductorToken);
     }
@@ -351,6 +418,7 @@ export default function App() {
             >
               Penumpang
             </button>
+
             <button
               type="button"
               onClick={() => setBusRole('kondektur')}
@@ -396,6 +464,7 @@ export default function App() {
               {BOS_BRAND}
             </span>
           </div>
+
           <button
             type="button"
             onClick={() => navigatePortal('bus')}
@@ -414,6 +483,7 @@ export default function App() {
               {ADMIN_BRAND}
             </span>
           </div>
+
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
@@ -424,6 +494,7 @@ export default function App() {
               <span className="hidden sm:inline">BOS.M3CAR.ID</span>
               <span className="sm:hidden">Bos</span>
             </button>
+
             <button
               type="button"
               onClick={() => navigatePortal('bus')}
@@ -528,12 +599,14 @@ export default function App() {
           setActivePendingOrder(null);
           setActiveTicket(paidBooking);
           fetchSeats();
+
           if (busRole === 'kondektur' && conductorToken) {
             fetchManifest(conductorToken);
           }
         }}
         onOrderInvalidated={() => {
           fetchSeats();
+
           if (busRole === 'kondektur' && conductorToken) {
             fetchManifest(conductorToken);
           }
@@ -541,7 +614,10 @@ export default function App() {
       />
 
       {/* E-Tiket + Unique QR Modal (hanya untuk tiket berstatus PAID) */}
-      <TicketModal booking={activeTicket} onClose={() => setActiveTicket(null)} />
+      <TicketModal
+        booking={activeTicket}
+        onClose={() => setActiveTicket(null)}
+      />
 
       {/* Ticket Lookup Modal */}
       <TicketLookupModal
@@ -549,6 +625,7 @@ export default function App() {
         onClose={() => setLookupOpen(false)}
         onSelectTicket={(b) => {
           setLookupOpen(false);
+
           if (isSettledBooking(b)) {
             setActiveTicket(b);
           } else {
@@ -558,4 +635,4 @@ export default function App() {
       />
     </div>
   );
-}
+        }
