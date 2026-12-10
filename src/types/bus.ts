@@ -312,6 +312,8 @@ export interface BookingRecord {
   source: 'penumpang' | 'kondektur';
   createdAt: string;
   checkedInAt?: string;
+  /** Passenger explicitly checked their booking code; no payment or check-in is implied. */
+  arrivalRequestedAt?: string;
 }
 
 export interface ConductorSeatDetail {
@@ -391,6 +393,7 @@ export interface ConductorManifestResponse {
   departureTime: string;
   seats: ConductorSeatDetail[];
   bookings: BookingRecord[];
+  arrivalQueue?: BookingRecord[];
   stats: {
     totalSeats: number;
     availableCount: number;

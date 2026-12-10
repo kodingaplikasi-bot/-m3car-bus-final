@@ -1262,7 +1262,7 @@ export default function BosDashboard({
                         <th className="px-4 py-2.5 text-right">Bruto</th>
                         <th className="px-4 py-2.5 text-right">Komisi</th>
                         <th className="px-4 py-2.5 text-right">Bersih Anda</th>
-                        <th className="px-4 py-2.5 text-right">QR</th>
+                        <th className="px-4 py-2.5 text-right">Kode</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/10">
@@ -1278,9 +1278,10 @@ export default function BosDashboard({
                             <td className="px-4 py-2.5 font-mono">
                               <p className="text-orange-400 font-semibold">{b.txId}</p>
                               <p className="text-[11px] text-slate-200">{b.bookingCode || b.id}</p>
-                              <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${b.paymentStatus === 'pending' ? 'bg-amber-500/20 text-amber-300' : b.paymentStatus === 'paid' || b.paymentStatus === 'recovered' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'}`}>
-                                {b.paymentStatus === 'pending' ? 'BELUM BAYAR' : b.paymentStatus === 'paid' || b.paymentStatus === 'recovered' ? 'LUNAS' : b.paymentStatus === 'cancelled' ? 'HANGUS / BATAL' : b.paymentStatus}
+                              <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${b.paymentStatus === 'pending' ? 'bg-red-500/20 text-red-300' : b.paymentStatus === 'paid' || b.paymentStatus === 'recovered' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'}`}>
+                                {b.paymentStatus === 'pending' ? 'BELUM BAYAR' : b.paymentStatus === 'paid' || b.paymentStatus === 'recovered' ? 'SUDAH LUNAS' : b.paymentStatus === 'cancelled' ? 'DITOLAK / HANGUS' : b.paymentStatus}
                               </span>
+                              {b.arrivalRequestedAt&&<p className="text-xs text-sky-300">CEK KODE diterima</p>}{b.status==='checked_in'&&<p className="text-xs text-emerald-400">SUDAH CHECK-IN</p>}
                             </td>
                             <td className="px-4 py-2.5">
                               <p className="font-medium text-white">{b.passengerName}</p>
@@ -1300,12 +1301,12 @@ export default function BosDashboard({
                             <td className="px-4 py-2.5 text-right">
                               <button
                                 type="button"
-                                disabled={b.paymentStatus !== 'paid' && b.paymentStatus !== 'recovered'}
+                                disabled={!b.bookingCode}
                                 onClick={() => onOpenTicket(b)}
                                 className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-slate-800 px-2.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-700"
                               >
                                 <Ticket className="h-3.5 w-3.5" />
-                                <span>QR</span>
+                                <span>Kode</span>
                               </button>
                             </td>
                           </tr>

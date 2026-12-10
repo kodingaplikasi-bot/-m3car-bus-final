@@ -350,13 +350,13 @@ export default function AdminDashboard({
 function isSettledTicket(b: BookingRecord): boolean {
   const settled = b.paymentStatus === 'paid' || b.paymentStatus === 'recovered';
   const hasCode = Boolean(b.bookingCode || (b.id && b.id.startsWith('M3C-')));
-  return settled && hasCode && Boolean(b.qrToken);
+  return settled && hasCode;
 }
 
 function getPaymentBadgeClasses(status?: string): string {
   if (status === 'paid') return 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
   if (status === 'recovered') return 'bg-sky-500/20 text-sky-300 border border-sky-500/30';
-  if (status === 'pending') return 'bg-amber-500/20 text-amber-300 border border-amber-500/30';
+  if (status === 'pending') return 'bg-red-500/20 text-red-300 border border-red-500/30';
   if (status === 'failed' || status === 'cancelled') {
     return 'bg-red-500/20 text-red-300 border border-red-500/30';
   }
@@ -472,8 +472,9 @@ function OverviewSection({
                           b.paymentStatus,
                         )}`}
                       >
-                        {b.paymentStatus}
+                        {b.paymentStatus==='pending'?'BELUM BAYAR':b.paymentStatus==='paid'||b.paymentStatus==='recovered'?'SUDAH LUNAS':b.paymentStatus==='cancelled'?'DITOLAK / HANGUS':b.paymentStatus}
                       </span>
+                      {b.arrivalRequestedAt&&<p className="text-xs text-sky-300">CEK KODE diterima</p>}{b.status==='checked_in'&&<p className="text-xs text-emerald-400">SUDAH CHECK-IN</p>}
                     </td>
                     <td className="px-4 py-3 text-right font-mono font-semibold text-white tabular-nums">
                       {formatRupiah(b.totalPrice)}
@@ -489,7 +490,7 @@ function OverviewSection({
                           className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-700"
                         >
                           <Ticket className="h-3.5 w-3.5" />
-                          <span>QR</span>
+                          <span>Kode</span>
                         </button>
                       ) : (
                         <span className="text-[11px] text-slate-500">-</span>
@@ -2063,8 +2064,9 @@ function BossesSection({
                           b.paymentStatus,
                         )}`}
                       >
-                        {b.paymentStatus}
+                        {b.paymentStatus==='pending'?'BELUM BAYAR':b.paymentStatus==='paid'||b.paymentStatus==='recovered'?'SUDAH LUNAS':b.paymentStatus==='cancelled'?'DITOLAK / HANGUS':b.paymentStatus}
                       </span>
+                      {b.arrivalRequestedAt&&<p className="text-xs text-sky-300">CEK KODE diterima</p>}{b.status==='checked_in'&&<p className="text-xs text-emerald-400">SUDAH CHECK-IN</p>}
                     </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-white">
                       {formatRupiah(b.totalPrice)}
@@ -3269,6 +3271,7 @@ function TransactionsRecoverySection({
                             </span>
                           )}
                         </div>
+                        {b.arrivalRequestedAt&&<p className="text-xs text-sky-300">CEK KODE diterima</p>}{b.status==='checked_in'&&<p className="text-xs text-emerald-400">SUDAH CHECK-IN</p>}
                         {b.paymentMethod&&<p className="text-xs text-slate-300">{b.paymentMethod} · Kenek: {b.paymentConductorName||b.paymentVerifiedBy} · {b.paymentVerifiedAt?new Date(b.paymentVerifiedAt).toLocaleString('id-ID',{timeZone:'Asia/Jakarta'}):'-'}</p>}
                         {b.paymentProof && (
                           <button

@@ -1,11 +1,8 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
-  Camera,
   CheckCircle2,
   LogOut,
-  QrCode,
   Search,
-  Ticket,
   UserPlus,
   ZoomIn,
   ZoomOut,
@@ -30,7 +27,6 @@ import type {
   SeatLayoutType,
 } from '../types/bus.ts';
 import BusCabin3D from './BusCabin3D.tsx';
-import QrScannerModal from './QrScannerModal.tsx';
 
 interface ConductorDashboardProps {
   token: string;
@@ -69,7 +65,6 @@ export default function ConductorDashboard({
   onDateChange,
   onTimeChange,
   onRefresh,
-  onOpenTicket,
   onOrderCreated,
   onLogout,
 }: ConductorDashboardProps) {
@@ -102,8 +97,6 @@ export default function ConductorDashboard({
 
   const [viewMode, setViewMode] = useState<'3d' | 'grid'>('3d');
   const [inspectedSeat, setInspectedSeat] = useState<number>(1);
-  const [qrInput, setQrInput] = useState('');
-  const [scannerOpen, setScannerOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [walkInName, setWalkInName] = useState('');
   const [walkInWa, setWalkInWa] = useState('');
@@ -146,45 +139,28 @@ export default function ConductorDashboard({
     });
   }, [manifest, searchTerm]);
 
-  const handleCheckIn = async (code: string, paymentMethod?:'CASH'|'TRANSFER') => {
-    const trimmed = code.trim();
-    if (!trimmed) {
-      setNotice({ type: 'err', text: 'Masukkan Kode Tiket atau pindai QR untuk check-in.' });
-      return;
-    }
-
-    if(paymentMethod&&!window.confirm('Pastikan seluruh uang tiket benar-benar diterima sebelum mengesahkan '+paymentMethod+'. Lanjutkan?'))return;
-    setBusyAction(true);
-    setNotice(null);
-    try {
-      const res = await fetch('/api/conductor/checkin', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ code: trimmed,paymentMethod }),
-      });
-      const data = (await res.json()) as { booking?: BookingRecord; error?: string };
-      if (!res.ok || !data.booking) {
-        setNotice({ type: 'err', text: data.error ?? 'Gagal memverifikasi tiket.' });
-        return;
-      }
-      setQrInput('');
-      setNotice({
-        type: 'ok',
-        text: `Check-in berhasil: ${data.booking.passengerName} (Kursi ${data.booking.seatNumbers
-          .map((n) => String(n).padStart(2, '0'))
-          .join(', ')})`,
-      });
+  const handleAction = async (b:BookingRecord, action:'pay'|'checkin'|'reject', paymentMethod?:'CASH'|'TRANSFER') => {
+    if(!b.bookingCode||busyAction)return;
+    if(action==='pay'&&!window.confirm('Pastikan dana '+formatRupiah(b.totalPrice)+' benar-benar diterima melalui '+paymentMethod+'.'))return;
+    if(action==='reject'&&!window.confirm('Tolak booking '+b.bookingCode+'? Kursi akan dilepas dan komisi dikembalikan.'))return;
+    setBusyAction(true);setNotice(null);
+    try{
+      const res=await fetch('/api/conductor/checkin',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({code:b.bookingCode,action,paymentMethod})});
+      const data=await res.json() as {booking?:BookingRecord;error?:string};
+      if(!res.ok||!data.booking)throw Error(data.error||'Gagal memperbarui booking.');
+      setNotice({type:'ok',text:(action==='pay'?'Pembayaran LUNAS. Lanjut CHECK-IN.':action==='reject'?'Booking ditolak, kursi dilepas.':'CHECK-IN berhasil.')+' '+b.passengerName});
       await onRefresh();
-    } catch {
-      setNotice({ type: 'err', text: 'Gagal menghubungi server.' });
-    } finally {
-      setBusyAction(false);
-    }
+    }catch(e){setNotice({type:'err',text:e instanceof Error?e.message:'Gagal menghubungi server.'});}finally{setBusyAction(false);}
   };
-
+  const renderActions=(b:BookingRecord)=>{
+    if(b.status==='checked_in')return <span className="text-emerald-400 font-bold">SUDAH CHECK-IN</span>;
+    if(b.paymentStatus==='pending')return <div className="flex flex-wrap gap-2">
+      <button type="button" disabled={busyAction} onClick={()=>void handleAction(b,'pay','CASH')} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold disabled:opacity-50">BAYAR CASH</button>
+      <button type="button" disabled={busyAction} onClick={()=>void handleAction(b,'pay','TRANSFER')} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold disabled:opacity-50">BAYAR TRANSFER</button>
+      <button type="button" disabled={busyAction} onClick={()=>void handleAction(b,'reject')} className="rounded-lg bg-red-700 px-3 py-2 text-xs font-bold disabled:opacity-50">TOLAK</button></div>;
+    if(b.paymentStatus==='paid'||b.paymentStatus==='recovered')return <button type="button" disabled={busyAction} onClick={()=>void handleAction(b,'checkin')} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold disabled:opacity-50">CHECK-IN</button>;
+    return <span className="text-red-400 font-bold">DITOLAK / HANGUS</span>;
+  };
 
   const handleWalkInBooking = async (e: FormEvent) => {
     e.preventDefault();
@@ -260,7 +236,7 @@ export default function ConductorDashboard({
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto bg-[#0B1120] p-4 sm:p-6 space-y-5">
-      {/* Top Schedule & QR Check-In Bar */}
+      {/* Top schedule and live code queue */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-end rounded-2xl border border-white/10 bg-[#111827] p-4">
         <div className="lg:col-span-4 space-y-2">
           <div className="flex items-start justify-between gap-2">
@@ -348,47 +324,16 @@ export default function ConductorDashboard({
           </select>
         </div>
 
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            handleCheckIn(qrInput);
-          }}
-          className="lg:col-span-4 flex flex-col gap-2"
-        >
-          <div className="flex items-center justify-between">
-            <label htmlFor="cond-qr" className="text-xs font-medium text-slate-300">
-              Masukkan kode booking / scan tiket lunas
-            </label>
-            <button
-              type="button"
-              onClick={() => setScannerOpen(true)}
-              className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-orange-400 hover:bg-slate-700"
-            >
-              <Camera className="h-3.5 w-3.5" />
-              <span>Scan Kamera / Foto QR</span>
-            </button>
-          </div>
-          <div className="flex gap-2">
-            <input
-              id="cond-qr"
-              type="text"
-              value={qrInput}
-              onChange={(e) => setQrInput(e.target.value)}
-              placeholder="Kode tiket (M3C-...) atau hasil scan QR"
-              className="min-h-[42px] flex-1 rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white placeholder:text-slate-500 focus:border-orange-500 focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={busyAction}
-              className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-orange-500 px-3.5 text-xs font-bold text-slate-950 hover:bg-orange-400 whitespace-nowrap disabled:opacity-60"
-            >
-              <QrCode className="h-4 w-4" />
-              <span>Check-In</span>
-            </button>
-          </div>
-          <div className="grid grid-cols-2 gap-2">{(['CASH','TRANSFER'] as const).map(m=><button key={m} type="button" disabled={busyAction||!qrInput.trim()} onClick={()=>void handleCheckIn(qrInput,m)} className="rounded-xl bg-emerald-600 px-2 py-2 text-xs font-bold">SUDAH BAYAR - {m}</button>)}</div>
-        </form>
+        <div className="lg:col-span-4 text-sm text-slate-300">Penumpang menekan CEK KODE di HP. Booking otomatis masuk antrean di bawah, tanpa input ulang.</div>
       </div>
+      <section className="rounded-2xl border border-emerald-500/40 bg-[#111827] p-4 space-y-3">
+        <header className="flex justify-between items-center"><h2 className="text-lg font-bold text-white">ANTREAN CEK KODE ({manifest?.arrivalQueue?.length||0})</h2><span className="text-emerald-400 text-xs font-bold">LIVE</span></header>
+        {!(manifest?.arrivalQueue?.length)&&<p className="text-sm text-slate-400">Menunggu penumpang menekan CEK.</p>}
+        {manifest?.arrivalQueue?.map(b=><article key={b.id} className="rounded-xl border border-white/15 bg-slate-900 p-3 space-y-2">
+          <div className="flex flex-wrap justify-between gap-2"><strong className="text-white text-base">{b.passengerName}</strong><strong className={b.paymentStatus==='pending'?'text-red-400':'text-emerald-400'}>{b.paymentStatus==='pending'?'BELUM BAYAR':'SUDAH LUNAS'}</strong></div>
+          <p className="font-mono text-orange-300 break-all">{b.bookingCode}</p><p className="text-sm text-slate-200">{b.boardingStop||b.origin} → {b.alightingStop||b.destination} · {b.busName}</p><p className="text-sm text-slate-300">{formatIndonesianDate(b.date)} · {b.departureTime} WIB · Kursi {b.seatNumbers.join(', ')}</p><p className="font-bold text-white">{formatRupiah(b.totalPrice)}</p>{renderActions(b)}
+        </article>)}
+      </section>
 
       {/* 4 KPI Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -625,8 +570,8 @@ export default function ConductorDashboard({
                     <p className="font-mono text-orange-400">
                       {inspectedDetail.booking.bookingCode || inspectedDetail.booking.id}
                     </p>
-                    <p className="text-[10px] text-emerald-400 font-semibold">
-                      {inspectedDetail.booking.paymentStatus==='pending'?'BELUM BAYAR':'SUDAH BAYAR'}
+                    <p className={'text-[10px] font-semibold '+(inspectedDetail.booking.paymentStatus==='pending'?'text-red-400':'text-emerald-400')}>
+                      {inspectedDetail.booking.paymentStatus==='pending'?'BELUM BAYAR':'SUDAH LUNAS'}
                     </p>
                   </div>
                   <div>
@@ -639,33 +584,8 @@ export default function ConductorDashboard({
                   </div>
                 </div>
 
-                <div className="flex flex-wrap gap-2 pt-1">
-                  {inspectedDetail.booking.paymentStatus==='pending'&&(['CASH','TRANSFER'] as const).map(m=><button key={m} type="button" disabled={busyAction} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold" onClick={()=>handleCheckIn(inspectedDetail.booking!.bookingCode||'',m)}>SUDAH BAYAR - {m}</button>)}
-                  {inspectedDetail.booking.paymentStatus!=='pending' && inspectedDetail.booking.status !== 'checked_in' && (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      onClick={() =>
-                        handleCheckIn(
-                          inspectedDetail.booking!.bookingCode || inspectedDetail.booking!.id,
-                        )
-                      }
-                      className="flex min-h-[42px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-60"
-                    >
-                      <CheckCircle2 className="h-4 w-4" />
-                      <span>Check-In</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onOpenTicket(inspectedDetail.booking!)}
-                    className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-white hover:bg-slate-700"
-                  >
-                    <Ticket className="h-4 w-4" />
-                    <span>QR</span>
-                  </button>
-
-                </div>
+                <p className="text-sm text-white">{inspectedDetail.booking.route} · {formatRupiah(inspectedDetail.booking.totalPrice)}</p>
+                {renderActions(inspectedDetail.booking)}
               </div>
             ) : (
               <form onSubmit={handleWalkInBooking} className="space-y-2.5">
@@ -763,8 +683,8 @@ export default function ConductorDashboard({
                           {b.bookingCode || b.id}
                         </p><p className="text-xs text-slate-300">{[b.busPoName,b.busName,b.busVehicleCode||b.busCodeNumber].filter(Boolean).join(' · ')} · {b.departureTime} WIB</p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
-                            {b.paymentStatus==='pending'?'BELUM BAYAR':`LUNAS${b.paymentMethod?' - '+b.paymentMethod:''}`}
+                          <span className={'rounded px-1.5 py-0.5 text-[10px] font-bold '+(b.paymentStatus==='pending'?'bg-red-500/20 text-red-300':'bg-emerald-500/20 text-emerald-300')}>
+                            {b.paymentStatus==='pending'?'BELUM BAYAR':`SUDAH LUNAS${b.paymentMethod?' - '+b.paymentMethod:''}`}
                           </span>
                           <span
                             className={`text-[11px] font-semibold ${
@@ -776,27 +696,8 @@ export default function ConductorDashboard({
                         </div>
                       </td>
                       <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          {b.paymentStatus==='pending'&&(['CASH','TRANSFER'] as const).map(m=><button key={m} type="button" disabled={busyAction} className="rounded-lg bg-emerald-600 px-2 py-2 text-xs font-bold" onClick={()=>handleCheckIn(b.bookingCode||'',m)}>SUDAH BAYAR - {m}</button>)}
-                          {b.paymentStatus!=='pending'&&b.status !== 'checked_in' && (
-                            <button
-                              type="button"
-                              disabled={busyAction}
-                              onClick={() => handleCheckIn(b.bookingCode || b.id)}
-                              className="rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                            >
-                              Check-In
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => onOpenTicket(b)}
-                            className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-700"
-                          >
-                            QR
-                          </button>
-
-                        </div>
+                        <p className="mb-2 text-white font-bold">{formatRupiah(b.totalPrice)}</p>
+                        {renderActions(b)}
                       </td>
                     </tr>
                   ))}
@@ -807,18 +708,6 @@ export default function ConductorDashboard({
         </div>
       </div>
 
-      {/* Live Camera / Image QR Scanner Modal for Kondektur */}
-      <QrScannerModal
-        open={scannerOpen}
-        title="Pindai QR E-Tiket Penumpang"
-        subtitle="Arahkan kamera ke QR E-Tiket penumpang atau unggah gambar QR untuk verifikasi Check-In."
-        onClose={() => setScannerOpen(false)}
-        onDecoded={(payload) => {
-          setScannerOpen(false);
-          setQrInput(payload);
-          setQrInput(payload);
-        }}
-      />
     </div>
   );
 }

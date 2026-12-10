@@ -36,7 +36,7 @@ function isSettledBooking(b: BookingRecord | null | undefined): b is BookingReco
   if (!b) return false;
   const settled = b.paymentStatus === 'paid' || b.paymentStatus === 'recovered';
   const hasCode = Boolean(b.bookingCode || (b.id && b.id.startsWith('M3C-')));
-  return settled && hasCode && Boolean(b.qrToken);
+  return (settled || b.doorPayment === true) && hasCode;
 }
 
 type BusPortalRole = 'penumpang' | 'kondektur';
@@ -133,8 +133,11 @@ function AuthenticatedConductorView({
   }, [token, onTokenSync]);
 
   useEffect(() => {
+    if (!isAdmin && assignedRouteIds.length && !assignedRouteIds.includes(routeId)) {
+      onRouteChange(assignedRouteIds[0]); return;
+    }
     onFetchManifest(token);
-  }, [token, routeId, date, departureTime, onFetchManifest]);
+  }, [token, routeId, date, departureTime, onFetchManifest, isAdmin, assignedRouteIds, onRouteChange]);
 
   return (
     <ConductorDashboard
@@ -181,7 +184,7 @@ export default function App() {
 
   const [activeTicket, setActiveTicket] = useState<BookingRecord | null>(null);
   const activeTicketId=activeTicket?.id;
-  const activeTicketPending=activeTicket?.doorPayment===true&&activeTicket.paymentStatus==='pending';
+  const activeTicketPending=activeTicket?.status!=='checked_in' && (activeTicket?.paymentStatus==='pending'||activeTicket?.paymentStatus==='paid'||activeTicket?.paymentStatus==='recovered');
   useEffect(()=>{
     if(!activeTicketId||!activeTicketPending)return;
     let alive=true;
@@ -191,9 +194,10 @@ export default function App() {
       const j=await r.json();
       if(alive&&j.booking&&j.booking.id===activeTicketId)setActiveTicket(prev=>prev?.id===activeTicketId?j.booking:prev);
     }catch{/* keep current booking and retry */}};
-    const timer=setInterval(()=>void refresh(),5000);
+    const unsub=subscribePublicSync(()=>void refresh());
+    const timer=setInterval(()=>{if(!document.hidden)void refresh();},5000);
     void refresh();
-    return()=>{alive=false;clearInterval(timer);};
+    return()=>{alive=false;unsub();clearInterval(timer);};
   },[activeTicketId,activeTicketPending]);
   const [lookupOpen, setLookupOpen] = useState<boolean>(false);
 
@@ -368,7 +372,7 @@ export default function App() {
           void fetchManifest(conductorToken);
         }
       }
-    }, 12000);
+    }, 5000);
 
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
@@ -451,7 +455,7 @@ export default function App() {
                 className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-white hover:bg-slate-700 whitespace-nowrap transition-colors"
               >
                 <Ticket className="h-3.5 w-3.5 text-orange-400" />
-                <span>Cek Tiket</span>
+                <span>CEK KODE</span>
               </button>
             ) : (
               <button

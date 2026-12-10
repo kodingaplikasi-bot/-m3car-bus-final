@@ -216,7 +216,7 @@ function sanitizePublicBooking(b: BookingRecord): BookingRecord {
   return {
     ...b,
     bookingCode: settled || b.doorPayment ? b.bookingCode : null,
-    qrToken: settled ? b.qrToken : null,
+    qrToken: settled && !b.doorPayment ? b.qrToken : null,
     paymentProof: sanitizedProof,
   };
 }
@@ -330,7 +330,7 @@ async function settleOrderAsPaid(
 ): Promise<string> {
   const code = order.bookingCode || issueUniqueBookingCode(store, order.date);
   order.bookingCode = code;
-  order.qrToken = await generateQrToken({
+  order.qrToken = order.doorPayment ? null : await generateQrToken({
     id: code,
     routeId: order.routeId,
     route: order.route,
@@ -1255,6 +1255,29 @@ export async function handleApiRequest(
       return jsonResponse({ bookings: matches });
     }
 
+    // Explicit CEK KODE: a valid code signals arrival, not payment or admission.
+    // Repeated checks are idempotent. Public sync contains no passenger identity.
+    if (method === 'POST' && path === '/api/bookings/check-code') {
+      const body = await parseJsonBody(request);
+      const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+      if (!/^M3C-[A-Z0-9-]{3,90}$/.test(code)) return jsonResponse({error:'Masukkan kode booking M3C-... yang valid.'},400);
+      const outcome = await store.withLock(async () => {
+        const data = await store.readState();
+        if (await sweepExpiredPendingHolds(store,data)) await saveWithSync(store,data,{eventType:'booking_cancelled'});
+        const order = data.bookings.find(b => !b.archived && b.bookingCode?.toUpperCase() === code);
+        if (!order) return null;
+        const active = (isBookingPaymentSettled(order) || (order.doorPayment && order.paymentStatus === 'pending' && isSeatOccupiedByBooking(order))) &&
+          order.status !== 'checked_in' && data.buses.some(b=>b.id===order.busId && b.active);
+        if (active && !order.arrivalRequestedAt) {
+          order.arrivalRequestedAt = new Date().toISOString();
+          await saveWithSync(store,data,{eventType:'booking_arrived',routeId:order.routeId,date:order.date,departureTime:order.departureTime});
+        }
+        return sanitizePublicBooking(order);
+      });
+      if (!outcome) return jsonResponse({error:'Kode booking tidak ditemukan.'},404);
+      return jsonResponse({booking:outcome});
+    }
+
     if (method === 'POST' && path === '/api/bookings') {
       const body = await parseJsonBody(request);
       const passengerName =
@@ -2166,9 +2189,12 @@ export async function handleApiRequest(
       }
 
       const effectiveRouteId = routeToCheck?.id || allowedRoutes[0].id;
-      return jsonResponse(
-        buildConductorManifest(auth.data, effectiveRouteId, date, departureTime),
-      );
+      // Queue covers every assigned bus, including trips other than the selected manifest.
+      const arrivalQueue = auth.data.bookings.filter(b => !b.archived && b.arrivalRequestedAt &&
+        b.busId && auth.assignedBusIds.includes(b.busId) && b.status !== 'checked_in' &&
+        (isBookingPaymentSettled(b) || (b.doorPayment && b.paymentStatus === 'pending' && isSeatOccupiedByBooking(b))))
+        .sort((a,b)=>(b.arrivalRequestedAt || '').localeCompare(a.arrivalRequestedAt || ''));
+      return jsonResponse({...buildConductorManifest(auth.data, effectiveRouteId, date, departureTime),arrivalQueue});
     }
 
     if (method === 'POST' && path === '/api/conductor/checkin') {
@@ -2176,20 +2202,9 @@ export async function handleApiRequest(
       if (!auth.ok) return auth.response;
 
       const body = await parseJsonBody(request);
-      const rawInput = typeof body.code === 'string' ? body.code.trim() : '';
-      if (!rawInput) return jsonResponse({ error: 'Kode tiket atau data QR wajib diisi.' }, 400);
-
-      let targetCode = rawInput.toUpperCase();
-      if (rawInput.startsWith('{')) {
-        try {
-          const parsed = JSON.parse(rawInput) as { code?: string };
-          if (typeof parsed.code === 'string') {
-            targetCode = parsed.code.trim().toUpperCase();
-          }
-        } catch {
-          return jsonResponse({ error: 'Format QR tiket tidak dikenali.' }, 400);
-        }
-      }
+      const targetCode = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+      if (!/^M3C-[A-Z0-9-]{3,90}$/.test(targetCode)) return jsonResponse({error:'Kode booking M3C-... wajib diisi.'},400);
+      const action = body.action === 'reject' ? 'reject' : body.action === 'pay' || body.paymentMethod ? 'pay' : 'checkin';
 
       const outcome = await store.withLock<
         { ok: false; status: number; error: string } | { ok: true; booking: BookingRecord }
@@ -2198,19 +2213,27 @@ export async function handleApiRequest(
         const candidate = data.bookings.find(
           (b) =>
             !b.archived &&
-            ((b.bookingCode && b.bookingCode.toUpperCase() === targetCode) ||
-              b.id.toUpperCase() === targetCode ||
-              b.txId.toUpperCase() === targetCode),
+            b.bookingCode?.toUpperCase() === targetCode,
         );
         if (!candidate) return { ok: false, status: 404, error: `Tiket ${targetCode} tidak ditemukan.` };
         const liveBus=data.buses.find(b=>b.id===candidate.busId);
         if(!liveBus||!liveBus.active||(!auth.caller.isAdmin&&(liveBus.conductorEmail||'').toLowerCase()!==auth.caller.emailLower))return {ok:false,status:403,error:'Tiket bukan armada yang ditugaskan.'};
         if(candidate.status==='checked_in')return {ok:false,status:409,error:'Kode booking sudah digunakan.'};
+        if(action==='reject'){
+          if(candidate.paymentStatus==='cancelled'||candidate.paymentStatus==='failed') return {ok:true,booking:candidate};
+          if(candidate.paymentStatus!=='pending'||!candidate.doorPayment)return {ok:false,status:409,error:'Tiket lunas tidak boleh ditolak tanpa rekonsiliasi Admin Pusat.'};
+          markOrderUnpaidInvalid(candidate,'cancelled','Booking ditolak kondektur: penumpang tidak jadi naik.',auth.caller.email);
+          appendAudit(data,auth.caller.email,'transaksi','BOOKING_DITOLAK',`Kode ${candidate.bookingCode}; kursi ${candidate.seatNumbers.join(', ')} dilepas.`);
+          await store.releaseSeatLocks({routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime,seatNumbers:candidate.seatNumbers,orderId:candidate.id});
+          await saveWithSync(store,data,{eventType:'booking_cancelled',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime});
+          return {ok:true,booking:candidate};
+        }
+        if(action==='pay'&&isBookingPaymentSettled(candidate))return {ok:false,status:409,error:'Tiket sudah lunas. Gunakan CHECK-IN.'};
         if(candidate.doorPayment&&candidate.paymentStatus==='pending'){
           if(!candidate.bookingCode||candidate.bookingCode.toUpperCase()!==targetCode)return {ok:false,status:400,error:'Masukkan kode booking resmi.'};
           if(!candidate.paymentHoldExpiresAt||!Number.isFinite(Date.parse(candidate.paymentHoldExpiresAt))||Date.now()>=Date.parse(candidate.paymentHoldExpiresAt))return {ok:false,status:409,error:'Booking hangus; pesan ulang kursi jika tersedia.'};
           const method=body.paymentMethod;
-          if(method!=='CASH'&&method!=='TRANSFER')return {ok:false,status:400,error:'Pilih SUDAH BAYAR - CASH atau TRANSFER setelah dana diterima.'};
+          if(action!=='pay'||(method!=='CASH'&&method!=='TRANSFER'))return {ok:false,status:400,error:'Pilih BAYAR CASH atau BAYAR TRANSFER setelah dana diterima.'};
           if(!auth.caller.isAdmin && (candidate.ownerBossEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Pemilik kendaraan berubah. Hubungi Admin Utama.'};
           if(candidate.secondaryPaymentEmail){
             const q=await store.getRegionQuota(candidate.secondaryPaymentEmail);
@@ -2218,8 +2241,8 @@ export async function handleApiRequest(
           }
           await settleOrderAsPaid(data,candidate,auth.caller.email);
           candidate.paymentMethod=method;candidate.paymentConductorName=auth.caller.isAdmin?'Admin Utama':liveBus.conductorName||auth.caller.email;
-          candidate.status='checked_in';candidate.checkedInAt=new Date().toISOString();
-          appendAudit(data,auth.caller.email,'transaksi','BAYAR_DI_PINTU',`Kode ${candidate.bookingCode}; Kenek ${candidate.paymentConductorName}; ${method}; ${candidate.checkedInAt}; ${candidate.seatNumbers.length} kursi.`);
+          candidate.status='booked';
+          appendAudit(data,auth.caller.email,'transaksi','BAYAR_DI_PINTU',`Kode ${candidate.bookingCode}; Kenek ${candidate.paymentConductorName}; ${method}; ${candidate.paymentVerifiedAt}; ${candidate.seatNumbers.length} kursi. Menunggu CHECK-IN.`);
           await store.markSeatLocksPaid({routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime,seatNumbers:candidate.seatNumbers,orderId:candidate.id});
           await saveWithSync(store,data,{eventType:'payment_updated',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime});
           return {ok:true,booking:candidate};
@@ -2250,7 +2273,7 @@ export async function handleApiRequest(
             auth.caller.email,
             'transaksi',
             'CHECKIN_TIKET',
-            `Kondektur memverifikasi QR tiket ${candidate.bookingCode || candidate.id} (${candidate.passengerName}).`,
+            `Kondektur check-in kode booking ${candidate.bookingCode || candidate.id} (${candidate.passengerName}).`,
           );
           await saveWithSync(store, data, {
             eventType: 'payment_updated',
@@ -2907,7 +2930,11 @@ export async function handleApiRequest(
           }));
           const totals = rows.reduce((t, b) => ({ gross: t.gross + b.gross, commission: t.commission + b.commission, net: t.net + b.net }), { gross: 0, commission: 0, net: 0 });
           const q=await store.getRegionQuota(caller.emailLower);
-          return jsonResponse({ totals, scope: 'own_region', regionName: secondaryRecord!.regionName, regionSlot: secondaryRecord!.regionSlot, tokens: {remaining:q.remaining,used:q.used,available:availableTokens(q)}, rows: rows.sort((a,b) => b.paidAt.localeCompare(a.paidAt)) });
+          const checkedBookings = data.bookings.filter(b => !b.archived && b.arrivalRequestedAt &&
+            b.secondaryPaymentEmail?.toLowerCase() === caller.emailLower && b.regionSlot === secondaryRecord!.regionSlot)
+            .map(b=>({id:b.id,code:b.bookingCode,passengerName:b.passengerName,route:b.route,seatNumbers:b.seatNumbers,totalPrice:b.totalPrice,date:b.date,departureTime:b.departureTime,paymentStatus:b.paymentStatus,status:b.status}))
+            .reverse();
+          return jsonResponse({ totals, scope: 'own_region', regionName: secondaryRecord!.regionName, regionSlot: secondaryRecord!.regionSlot, tokens: {remaining:q.remaining,used:q.used,available:availableTokens(q)}, rows: rows.sort((a,b) => b.paidAt.localeCompare(a.paidAt)), checkedBookings });
         }
         return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
       }
