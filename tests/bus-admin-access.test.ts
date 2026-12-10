@@ -136,7 +136,7 @@ const otherEmail='other-region@example.com';
 await checkoutStore.setSecondaryAdmin({email:otherEmail,regionSlot:2,regionName:'Kalideres',active:true,updatedBy:CENTRAL_ADMIN_EMAIL,updatedAt:new Date().toISOString()});
 await checkoutStore.addRegionTokens(otherEmail,45,'other-refill-01',CENTRAL_ADMIN_EMAIL);
 const beforePurge=await checkoutStore.readState();
-const otherBooking={...paid,id:'OTHER-ORDER-001',txId:'OTHER-TRX-001',bookingCode:'OTHER-CODE-001',ownerBossEmail:otherEmail,secondaryPaymentEmail:undefined,regionSlot:2,busId:undefined,walletCredited:false};
+const otherBooking={...paid,id:'OTHER-ORDER-001',txId:'OTHER-TRX-001',bookingCode:'OTHER-CODE-001',qrToken:JSON.stringify({id:'OTHER-CODE-001'}),ownerBossEmail:otherEmail,secondaryPaymentEmail:undefined,secondaryPayment:undefined,regionSlot:2,busId:undefined,walletCredited:false};
 beforePurge.bookings.push(otherBooking);
 await checkoutStore.saveState(beforePurge);
 await checkoutStore.saveBackupPayload('BKP-PURGE-1',JSON.stringify({meta:{recordCounts:{bookings:beforePurge.bookings.length}},snapshot:beforePurge}),beforePurge);
