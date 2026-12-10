@@ -28,11 +28,21 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isSecondaryRegistered() {
+      return isVerifiedUser() && request.auth.token.email is string &&
+        exists(/databases/$(database)/documents/bus_secondary_admins/$(hashing.sha256(request.auth.token.email.lower()).toHexString()));
+    }
+
     function isAdmin() {
-      return isVerifiedUser() && (
-        request.auth.token.email == 'kodingaplikasi@gmail.com' ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-      );
+      return isVerifiedUser() && request.auth.token.email == 'kodingaplikasi@gmail.com';
+    }
+
+    // Server service account only. Client roles, including primary, may not write payment profiles.
+    match /bus_secondary_payment/{id} {
+      allow read, write: if false;
+    }
+    match /bus_secondary_admins/{id} {
+      allow read, write: if false;
     }
 
     function isValidEmailField(val) {
@@ -360,7 +370,7 @@ service cloud.firestore {
       allow get: if isValidId(driverId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
       allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
       allow create: if isValidId(driverId) &&
-        isVerifiedUser() &&
+        isVerifiedUser() && !isSecondaryRegistered() &&
         isValidDriverMember(incoming()) &&
         incoming().id == driverId &&
         incoming().createdAt == request.time &&
@@ -371,7 +381,7 @@ service cloud.firestore {
           get(/databases/$(database)/documents/buses/$(incoming().busId)).data.ownerBossEmail == request.auth.token.email
         ));
       allow update: if isValidId(driverId) &&
-        isVerifiedUser() &&
+        isVerifiedUser() && !isSecondaryRegistered() &&
         isValidDriverMember(incoming()) &&
         incoming().id == existing().id &&
         incoming().ownerBossId == existing().ownerBossId &&
@@ -380,7 +390,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (isAdmin() || existing().ownerEmail == request.auth.token.email) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['busId', 'name', 'phone', 'licenseNumber', 'active', 'updatedAt']);
-      allow delete: if isValidId(driverId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
+      allow delete: if isValidId(driverId) && isVerifiedUser() && !isSecondaryRegistered() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
     }
 
     // Boss Top-ups (client creation strictly pending + uncredited; status settlement strictly server-side / Admin)
@@ -388,7 +398,7 @@ service cloud.firestore {
       allow get: if isValidId(topupId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
       allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
       allow create: if isValidId(topupId) &&
-        isVerifiedUser() &&
+        isVerifiedUser() && !isSecondaryRegistered() &&
         isValidBossTopup(incoming()) &&
         incoming().id == topupId &&
         incoming().status == 'pending' &&
@@ -455,7 +465,7 @@ service cloud.firestore {
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
       allow update: if isValidId(bookingId) &&
-        isVerifiedUser() &&
+        isVerifiedUser() && !isSecondaryRegistered() &&
         isValidBooking(incoming()) &&
         incoming().id == existing().id &&
         incoming().txId == existing().txId &&
