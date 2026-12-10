@@ -112,8 +112,8 @@ export default function BosDashboard({
   const [pdfPeriod, setPdfPeriod] = useState<PdfReportPeriod>('monthly');
   const [pdfDate, setPdfDate] = useState(() => getLocalTodayDate());
 
-  const fetchOverview = useCallback(async () => {
-    setLoading(true);
+  const fetchOverview = useCallback(async (background = false) => {
+    if (!background) setLoading(true);
     try {
       const res = await fetch('/api/bos/overview', {
         headers: { Authorization: `Bearer ${token}` },
@@ -125,7 +125,7 @@ export default function BosDashboard({
       if (!res.ok) throw new Error('Gagal memuat data');
       const json = (await res.json()) as BosOverviewResponse;
       setData(json);
-      if (json.buses.length > 0) {
+      if (!background && json.buses.length > 0) {
         setDriverBusId((prev) => prev || json.buses[0].id);
         setTopupBusId((prev) => prev || json.buses[0].id);
         setDeductBusId((prev) => prev || json.buses[0].id);
@@ -136,9 +136,9 @@ export default function BosDashboard({
         setScheduleDrafts(schedMap);
       }
     } catch {
-      setToast({ type: 'err', text: 'Gagal memuat data operasional Bos Bus.' });
+      if (!background) setToast({ type: 'err', text: 'Gagal memuat data operasional Bos Bus.' });
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   }, [token, onLogout]);
 
@@ -149,9 +149,10 @@ export default function BosDashboard({
   // Real-time Firestore public_sync subscription
   useEffect(() => {
     const unsubscribe = subscribePublicSync(() => {
-      void fetchOverview();
+      void fetchOverview(true);
     });
-    return () => unsubscribe();
+    const interval = window.setInterval(() => { if (!document.hidden) void fetchOverview(true); }, 10000);
+    return () => { unsubscribe(); window.clearInterval(interval); };
   }, [fetchOverview]);
 
   // Render active QRIS M3CAR payload for pending top-ups
@@ -1247,7 +1248,7 @@ export default function BosDashboard({
                     Transaksi Tiket Armada Anda ({data.bookings.length})
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Hanya menampilkan tiket PAID/RECOVERED untuk armada milik Anda sendiri
+                    Booking belum bayar, lunas dan hangus untuk armada milik Anda sendiri. Pendapatan hanya dari tiket lunas.
                   </p>
                 </div>
                 <div className="overflow-x-auto">
@@ -1266,7 +1267,7 @@ export default function BosDashboard({
                       {data.bookings.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="px-4 py-6 text-center text-slate-400">
-                            Belum ada transaksi tiket lunas pada armada Anda.
+                            Belum ada booking pada armada Anda.
                           </td>
                         </tr>
                       ) : (
@@ -1275,8 +1276,8 @@ export default function BosDashboard({
                             <td className="px-4 py-2.5 font-mono">
                               <p className="text-orange-400 font-semibold">{b.txId}</p>
                               <p className="text-[11px] text-slate-200">{b.bookingCode || b.id}</p>
-                              <span className="inline-block rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300 uppercase">
-                                {b.paymentStatus}
+                              <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${b.paymentStatus === 'pending' ? 'bg-amber-500/20 text-amber-300' : b.paymentStatus === 'paid' || b.paymentStatus === 'recovered' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-red-500/20 text-red-300'}`}>
+                                {b.paymentStatus === 'pending' ? 'BELUM BAYAR' : b.paymentStatus === 'paid' || b.paymentStatus === 'recovered' ? 'LUNAS' : b.paymentStatus === 'cancelled' ? 'HANGUS / BATAL' : b.paymentStatus}
                               </span>
                             </td>
                             <td className="px-4 py-2.5">
@@ -1292,11 +1293,12 @@ export default function BosDashboard({
                               {formatRupiah(b.commissionAmount ?? 0)}
                             </td>
                             <td className="px-4 py-2.5 text-right font-mono font-bold tabular-nums text-emerald-400">
-                              {formatRupiah(b.netBusRevenue ?? b.totalPrice)}
+                              {b.paymentStatus === 'paid' || b.paymentStatus === 'recovered' ? formatRupiah(b.netBusRevenue ?? b.totalPrice) : '—'}
                             </td>
                             <td className="px-4 py-2.5 text-right">
                               <button
                                 type="button"
+                                disabled={b.paymentStatus !== 'paid' && b.paymentStatus !== 'recovered'}
                                 onClick={() => onOpenTicket(b)}
                                 className="inline-flex min-h-[34px] items-center gap-1 rounded-lg bg-slate-800 px-2.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-700"
                               >

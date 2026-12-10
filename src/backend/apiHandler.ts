@@ -279,6 +279,49 @@ function adjustBusAndBossBalance(
   }
 }
 
+// A door reservation uses prepaid commission funds, not the passenger's cash fare.
+function debitBookingCommission(data: StoreData, booking: BookingRecord, bus: BusUnit, boss: BossAccount) {
+  const amount = Math.max(0, Math.round(booking.commissionAmount ?? 0));
+  if (booking.commissionDebit) return;
+  const before = Math.round(bus.walletBalance ?? 0);
+  if (before < amount || Math.round(boss.walletBalance ?? 0) < amount) {
+    throw new RegionQuotaError('Saldo komisi armada tidak cukup. Isi saldo terverifikasi dahulu.');
+  }
+  booking.commissionDebit = { amount, busId: bus.id, bossId: boss.id, ownerEmail: boss.ownerEmail };
+  if (!amount) return;
+  adjustBusAndBossBalance(data, bus, boss, -amount);
+  appendWalletTx(data, {
+    id: 'COM-' + booking.id, busId: bus.id, busName: bus.name,
+    bossId: boss.id, ownerEmail: boss.ownerEmail, type: 'commission_deduction',
+    direction: 'debit', amount, balanceBefore: before, balanceAfter: before - amount,
+    referenceId: booking.id, description: 'Potongan komisi booking ' + booking.bookingCode,
+    actor: 'Sistem Otomatis', createdAt: new Date().toISOString(),
+  });
+}
+
+function refundCancelledCommissions(data: StoreData) {
+  for (const order of data.bookings) {
+    const debit = order.commissionDebit;
+    if (!debit || debit.refunded || order.walletCredited ||
+        (order.paymentStatus !== 'cancelled' && order.paymentStatus !== 'failed')) continue;
+    const boss = data.bosses.find(b => b.id === debit.bossId && b.ownerEmail.toLowerCase() === debit.ownerEmail.toLowerCase());
+    if (!boss) throw new RegionQuotaError('Pemilik saldo asli tidak ditemukan; pengembalian komisi perlu rekonsiliasi.');
+    const bus = data.buses.find(b => b.id === debit.busId && b.ownerBossId === debit.bossId && (b.ownerBossEmail || '').toLowerCase() === debit.ownerEmail.toLowerCase());
+    const before = Math.round(bus?.walletBalance ?? boss.walletBalance ?? 0);
+    const amount = debit.amount;
+    debit.refunded = true;
+    if (!amount) continue;
+    adjustBusAndBossBalance(data, bus, boss, amount);
+    appendWalletTx(data, {
+      id: 'REF-' + order.id, busId: bus?.id ?? null, busName: order.busName,
+      bossId: boss.id, ownerEmail: debit.ownerEmail, type: 'commission_refund',
+      direction: 'credit', amount, balanceBefore: before, balanceAfter: before + amount,
+      referenceId: order.id, description: 'Pengembalian komisi booking batal/hangus ' + order.bookingCode,
+      actor: 'Sistem Otomatis', createdAt: new Date().toISOString(),
+    });
+  }
+}
+
 async function settleOrderAsPaid(
   store: StoreData,
   order: BookingRecord,
@@ -303,7 +346,15 @@ async function settleOrderAsPaid(
   if (opts?.gatewayTransactionId) order.gatewayTransactionId = opts.gatewayTransactionId;
   if (opts?.gatewayStatus) order.gatewayStatus = opts.gatewayStatus;
 
-  // Idempotent per-bus & boss wallet settlement ledger
+  // New door bookings already debit commission at reservation. Cash/transfer is
+  // collected at the bus, so never add its gross fare to the prepaid wallet.
+  if (order.doorPayment && order.commissionDebit) {
+    if (order.commissionDebit.refunded) throw new RegionQuotaError('Booking sudah hangus; pesan ulang.');
+    order.walletCredited = true;
+    return code;
+  }
+
+  // Legacy / online payment settlement remains unchanged.
   if (!order.walletCredited) {
     order.walletCredited = true;
     const bus = store.buses.find((b) => b.id === order.busId);
@@ -366,7 +417,7 @@ function settleTopupAsPaid(
   verifiedBy: string,
   opts?: { gatewayTransactionId?: string; gatewayStatus?: string },
 ): boolean {
-  const alreadyCredited = topup.status === 'paid' && Boolean(topup.walletCredited);
+  const alreadyCredited = Boolean(topup.walletCredited);
   topup.status = 'paid';
   topup.verifiedAt = topup.verifiedAt || new Date().toISOString();
   topup.verifiedBy = verifiedBy;
@@ -806,7 +857,7 @@ function buildBosOverview(store: StoreData, boss: BossAccount, env: AppEnv): Bos
         .filter(
           (bk) =>
             !bk.archived &&
-            isBookingPaymentSettled(bk) &&
+            (isBookingPaymentSettled(bk) || bk.doorPayment === true) &&
             bk.busId &&
             ownedBusIds.has(bk.busId),
         )
@@ -926,6 +977,7 @@ export async function sweepExpiredPendingHolds(store: StoreAdapter, data: StoreD
   );
   const changed = expirePendingBookings(data);
   if (!changed) return false;
+  refundCancelledCommissions(data);
 
   const expiredList = data.bookings.filter(
     (b) => beforePendingIds.has(b.id) && b.paymentStatus === 'cancelled',
@@ -957,6 +1009,7 @@ async function saveWithSync(
   syncMeta?: SyncBroadcastMeta,
   deletedDocs?: Array<{ collection: string; id: string }>,
 ) {
+  refundCancelledCommissions(data);
   await store.saveState(data, { syncMeta, deletedDocs });
 }
 
@@ -1297,10 +1350,16 @@ export async function handleApiRequest(
 
         const bus = data.buses.find((b) => b.id === route.busId);
         if (!bus || !bus.active) return { ok: false, statusCode: 400, error: 'Armada tidak aktif.' };
-        const receiver = (bus.ownerBossEmail || '').trim().toLowerCase();
-        const receiverRole = receiver ? await store.getSecondaryAdmin(receiver) : null;
-        if(!receiverRole?.active||!receiverRole.regionSlot)return {ok:false,statusCode:403,error:'Daerah belum aktif.'};
-        if (availableTokens(await store.getRegionQuota(receiver)) < 1) return { ok: false, statusCode: 409, error: 'Token daerah habis. Hubungi Admin Utama untuk isi ulang.' };
+        const boss = findBossForBus(data, bus);
+        if (!boss || !boss.active) return {ok:false,statusCode:403,error:'Pemilik armada belum aktif.'};
+        // Auto-link only to an active regional account that actually owns this fleet.
+        // Unassigned/inactive regions stay under central administration; never hand
+        // their bookings, wallet or funds to an unrelated regional account.
+        const ownerEmail = (bus.ownerBossEmail || boss.ownerEmail || '').trim().toLowerCase();
+        const ownerRegion = ownerEmail ? await store.getSecondaryAdmin(ownerEmail) : null;
+        const receiverRole = ownerRegion?.active && ownerRegion.regionSlot ? ownerRegion : null;
+        const receiver = receiverRole ? ownerEmail : undefined;
+        if (receiver && availableTokens(await store.getRegionQuota(receiver)) < 1) return { ok: false, statusCode: 409, error: 'Token daerah habis. Hubungi Admin Utama untuk isi ulang.' };
         if (source === 'kondektur') {
           if (
             conductorCaller &&
@@ -1315,7 +1374,6 @@ export async function handleApiRequest(
           }
         }
 
-        const boss = findBossForBus(data, bus);
         const maxSeatNum = bus?.seatCount ?? TOTAL_SEATS;
         const rawSeats = Array.isArray(body.seatNumbers) ? body.seatNumbers : [];
         const uniqueSeats = Array.from(
@@ -1345,7 +1403,7 @@ export async function handleApiRequest(
         if(!wa || !isValidWhatsapp(whatsappRaw))return {ok:false,statusCode:400,error:'Nomor WhatsApp wajib valid.'};
         const activeUnpaid=data.bookings.filter(b=>!b.archived&&b.paymentStatus==='pending'&&isSeatOccupiedByBooking(b)&&normalizeWhatsapp(b.whatsapp)===wa).reduce((n,b)=>n+b.seatNumbers.length,0);
         if(activeUnpaid+uniqueSeats.length>2)return {ok:false,statusCode:409,error:'Maksimal 2 kursi aktif belum bayar per nomor WhatsApp.'};
-        if(availableTokens(await store.getRegionQuota(receiver))<uniqueSeats.length)return {ok:false,statusCode:409,error:'Token daerah tidak cukup untuk jumlah kursi.'};
+        if(receiver && availableTokens(await store.getRegionQuota(receiver))<uniqueSeats.length)return {ok:false,statusCode:409,error:'Token daerah tidak cukup untuk jumlah kursi.'};
         const departureMs=Date.parse(date+'T'+departureTime+':00+07:00');
         const cutoffMs=departureMs-(source==='penumpang'?15:0)*60000;
         if(!Number.isFinite(cutoffMs)||Date.now()>=cutoffMs)return {ok:false,statusCode:409,error:source==='penumpang'?'Booking online sudah ditutup 15 menit sebelum berangkat. Silakan pesan langsung kepada kenek.':'Bus sudah memasuki waktu keberangkatan.'};
@@ -1402,6 +1460,7 @@ export async function handleApiRequest(
         const totalPrice = uniqueSeats.length * fare.pricePerSeat;
         const commissionAmount = uniqueSeats.length * fare.commissionPerSeat;
         const netBusRevenue = totalPrice - commissionAmount;
+        if ((bus.walletBalance ?? 0) < commissionAmount || (boss.walletBalance ?? 0) < commissionAmount) return {ok:false,statusCode:409,error:'Saldo komisi armada tidak cukup. Isi saldo terverifikasi dahulu.'};
         const now = new Date();
         const holdExpiresAt = new Date(cutoffMs).toISOString();
         const prefix=(bus.vehicleCode||bus.id).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,32)||'BUS';
@@ -1459,7 +1518,7 @@ export async function handleApiRequest(
           netBusRevenue,
           totalPrice,
           secondaryPaymentEmail: receiver,
-          regionSlot: receiverRole!.regionSlot,
+          regionSlot: receiverRole?.regionSlot,
           paymentQrLabel: 'Bayar di pintu bus',
           status: 'booked',
           paymentStatus: 'pending',
@@ -1472,6 +1531,7 @@ export async function handleApiRequest(
         };
 
         try {
+          debitBookingCommission(data, booking, bus, boss);
           data.bookings.push(booking);
           appendAudit(
             data,
@@ -2162,9 +2222,11 @@ export async function handleApiRequest(
           if(!candidate.paymentHoldExpiresAt||!Number.isFinite(Date.parse(candidate.paymentHoldExpiresAt))||Date.now()>=Date.parse(candidate.paymentHoldExpiresAt))return {ok:false,status:409,error:'Booking hangus; pesan ulang kursi jika tersedia.'};
           const method=body.paymentMethod;
           if(method!=='CASH'&&method!=='TRANSFER')return {ok:false,status:400,error:'Pilih SUDAH BAYAR - CASH atau TRANSFER setelah dana diterima.'};
-          if(!auth.caller.isAdmin && (candidate.secondaryPaymentEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Daerah kendaraan berubah. Hubungi Admin Utama.'};
-          const q=await store.getRegionQuota(candidate.secondaryPaymentEmail||'');
-          if(q.remaining<candidate.seatNumbers.length||Number(q.holds[candidate.id])!==candidate.seatNumbers.length)return {ok:false,status:409,error:'Token tidak cukup. Hubungi Admin Utama.'};
+          if(!auth.caller.isAdmin && (candidate.ownerBossEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Pemilik kendaraan berubah. Hubungi Admin Utama.'};
+          if(candidate.secondaryPaymentEmail){
+            const q=await store.getRegionQuota(candidate.secondaryPaymentEmail);
+            if(q.remaining<candidate.seatNumbers.length||Number(q.holds[candidate.id])!==candidate.seatNumbers.length)return {ok:false,status:409,error:'Token tidak cukup. Hubungi Admin Utama.'};
+          }
           await settleOrderAsPaid(data,candidate,auth.caller.email);
           candidate.paymentMethod=method;candidate.paymentConductorName=auth.caller.isAdmin?'Admin Utama':liveBus.conductorName||auth.caller.email;
           candidate.status='checked_in';candidate.checkedInAt=new Date().toISOString();
@@ -3610,6 +3672,8 @@ export async function handleApiRequest(
         if (!topup) return { ok: false, status: 404, error: 'Permintaan top-up tidak ditemukan.' };
 
         if (decision === 'paid') {
+          if (topup.walletCredited) return {ok:true,data:buildAdminOverview(data,env)};
+          if (topup.status !== 'pending') return {ok:false,status:409,error:'Hanya top-up PENDING yang dapat disahkan.'};
           settleTopupAsPaid(data, topup, auth.caller.email);
           appendAudit(
             data,
@@ -3970,6 +4034,15 @@ export async function handleApiRequest(
         const data = await store.readState();
         const target = data.bookings.find((b) => b.id === id || b.txId === id);
         if (!target) return null;
+        // Commission already reserved: do not let manual recovery change the
+        // immutable charge or resurrect a cancelled reservation outside checkout.
+        if (target.commissionDebit) {
+          if (body.totalPrice !== undefined && Number(body.totalPrice) !== target.totalPrice ||
+              body.commissionAmount !== undefined && Number(body.commissionAmount) !== target.commissionAmount ||
+              body.paymentStatus !== undefined && body.paymentStatus !== target.paymentStatus) {
+            throw new RegionQuotaError('Nominal dan status booking dengan komisi tercatat tidak boleh diubah lewat pemulihan. Gunakan pembatalan atau konfirmasi kondektur.');
+          }
+        }
 
         const prevSnap: RecoveryAuditEntry['previousSnapshot'] = {
           passengerName: target.passengerName,
@@ -4024,7 +4097,7 @@ export async function handleApiRequest(
           body.paymentStatus === 'failed' ||
           body.paymentStatus === 'cancelled'
             ? body.paymentStatus
-            : 'recovered';
+            : (target.commissionDebit ? target.paymentStatus : 'recovered');
         if (nextPaymentStatus === 'paid' || nextPaymentStatus === 'recovered') {
           await settleOrderAsPaid(data, target, auth.caller.email, {
             keepRecoveredStatus: nextPaymentStatus === 'recovered',
@@ -4038,7 +4111,7 @@ export async function handleApiRequest(
           });
         } else {
           target.paymentStatus = nextPaymentStatus;
-          target.bookingCode = null;
+          if (!target.doorPayment) target.bookingCode = null;
           target.qrToken = null;
           target.status = 'booked';
           await store.releaseSeatLocks({

@@ -137,6 +137,7 @@ export type WalletTransactionType =
   | 'topup'
   | 'ticket_credit'
   | 'commission_deduction'
+  | 'commission_refund'
   | 'operational_deduction'
   | 'settlement_payout'
   | 'manual_adjustment';
@@ -287,6 +288,8 @@ export interface BookingRecord {
   secondaryPaymentEmail?: string;
   regionSlot?: number;
   tokenConsumed?: boolean;
+  // Immutable reservation debit snapshot; refunded once if the unpaid reservation is cancelled.
+  commissionDebit?: { amount: number; busId: string; bossId: string; ownerEmail: string; refunded?: boolean };
   doorPayment?: boolean;
   paymentMethod?: 'CASH' | 'TRANSFER';
   paymentConductorName?: string;

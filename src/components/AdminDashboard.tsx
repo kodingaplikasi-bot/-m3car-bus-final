@@ -90,6 +90,7 @@ const NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboa
   { id: 'buses', label: 'Manajemen Bus', icon: Bus },
   { id: 'pricing', label: 'Manajemen Harga', icon: DollarSign },
   { id: 'bosses', label: 'Manajemen Bos Bus', icon: Users },
+  { id: 'qr', label: 'QRIS Top-up Pusat', icon: QrCode },
   { id: 'transactions', label: 'Transaksi & Pemulihan', icon: Search },
   { id: 'reports', label: 'Laporan PDF', icon: FileText },
   { id: 'settings', label: 'Pengaturan Umum', icon: Settings },
@@ -117,8 +118,8 @@ export default function AdminDashboard({
     [token],
   );
 
-  const fetchOverview = useCallback(async () => {
-    setLoading(true);
+  const fetchOverview = useCallback(async (background = false) => {
+    if (!background) setLoading(true);
     try {
       const res = await fetch('/api/admin/overview', {
         headers: { Authorization: `Bearer ${token}` },
@@ -131,18 +132,19 @@ export default function AdminDashboard({
       const data = (await res.json()) as AdminOverviewResponse;
       setOverview(data);
     } catch {
-      setToast({ type: 'err', text: 'Gagal memuat data kendali ADMIN.M3CAR.ID.' });
+      if (!background) setToast({ type: 'err', text: 'Gagal memuat data kendali ADMIN.M3CAR.ID.' });
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   }, [token, onLogout]);
 
   useEffect(() => {
     void fetchOverview();
     const unsubscribeSync = subscribePublicSync(() => {
-      void fetchOverview();
+      void fetchOverview(true);
     });
-    return () => unsubscribeSync();
+    const interval = window.setInterval(() => { if (!document.hidden) void fetchOverview(true); }, 10000);
+    return () => { unsubscribeSync(); window.clearInterval(interval); };
   }, [fetchOverview]);
 
   const runMutation = async (
@@ -389,10 +391,11 @@ function OverviewSection({
             {formatRupiah(overview.totals.commissionTotal)}
           </p>
           <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
-            {overview.pricing.m3carCommissionType === 'percent'
+            Komisi tiket lunas · {overview.pricing.m3carCommissionType === 'percent'
               ? `Tarif komisi ${overview.pricing.m3carCommissionValue}%`
               : `Komisi tetap ${formatRupiah(overview.pricing.m3carCommissionValue)}/kursi`}
           </p>
+          <p className="text-[11px] text-amber-300">Komisi booking belum bayar ditahan: {formatRupiah(overview.allTransactions.filter(b => !b.archived && b.paymentStatus === 'pending' && b.commissionDebit && !b.commissionDebit.refunded).reduce((sum,b) => sum + (b.commissionDebit?.amount ?? 0),0))}</p>
         </div>
         <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
           <p className="text-xs text-slate-400">Saldo Bersih Bos Bus</p>
@@ -2171,14 +2174,15 @@ function BossesSection({
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() =>
-                              onMutate(
+                            onClick={() => {
+                              if (!window.confirm('Pastikan dana ' + formatRupiah(t.amount) + ' benar-benar diterima untuk top-up ' + t.id + '. Sahkan saldo?')) return;
+                              void onMutate(
                                 `/api/admin/topups/${encodeURIComponent(t.id)}/verify`,
                                 'POST',
                                 { decision: 'paid', note: 'Disetujui Admin setelah pengecekan mutasi' },
                                 `Top-up ${t.id} disetujui (PAID) dan saldo bus ditambah.`,
-                              )
-                            }
+                              );
+                            }}
                             className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-bold text-white hover:bg-emerald-500"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />

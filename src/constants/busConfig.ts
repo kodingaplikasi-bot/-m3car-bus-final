@@ -303,7 +303,7 @@ export function computeRouteSeatFare(
 
   let commissionPerSeat = 0;
   if (pricing.m3carCommissionType === 'percent') {
-    commissionPerSeat = Math.round((baseFare * Math.max(0, Math.min(100, pricing.m3carCommissionValue))) / 100);
+    commissionPerSeat = Math.round((pricePerSeat * Math.max(0, Math.min(100, pricing.m3carCommissionValue))) / 100);
   } else {
     commissionPerSeat = Math.max(0, Math.min(baseFare, pricing.m3carCommissionValue));
   }
