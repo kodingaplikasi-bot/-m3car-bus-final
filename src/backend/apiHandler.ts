@@ -412,7 +412,7 @@ function markOrderUnpaidInvalid(
   gatewayStatus?: string,
 ) {
   order.paymentStatus = targetStatus;
-  order.bookingCode = null;
+  if(!order.doorPayment)order.bookingCode = null;
   order.qrToken = null;
   order.status = 'booked';
   order.paymentFailureReason = reason;
@@ -920,7 +920,7 @@ function sanitizeSegments(input: unknown): SegmentFareRule[] {
   return out;
 }
 
-async function sweepExpiredPendingHolds(store: StoreAdapter, data: StoreData): Promise<boolean> {
+export async function sweepExpiredPendingHolds(store: StoreAdapter, data: StoreData): Promise<boolean> {
   const beforePendingIds = new Set(
     data.bookings.filter((b) => b.paymentStatus === 'pending').map((b) => b.id),
   );
@@ -1183,7 +1183,7 @@ export async function handleApiRequest(
           400,
         );
       }
-      const data = await store.readState();
+      const data = await store.withLock(async()=>{const current=await store.readState();if(await sweepExpiredPendingHolds(store,current))await saveWithSync(store,current,{eventType:'booking_cancelled'});return current;});
       const matches = data.bookings
         .filter((b) => {
           if (b.archived) return false;
@@ -1802,6 +1802,9 @@ export async function handleApiRequest(
 
     const submitProofMatch = /^\/api\/payments\/([^/]+)\/submit-proof$/.exec(path);
     if (method === 'POST' && submitProofMatch) {
+      return jsonResponse({error:'M3CAR BUS hanya menerima pembayaran di pintu bus. Upload bukti tidak tersedia.'},410);
+    }
+    if (method === 'POST' && submitProofMatch && false) {
       const targetId = decodeURIComponent(submitProofMatch[1]).trim().toUpperCase();
       const body = await parseJsonBody(request);
       const payerReference =
@@ -2984,7 +2987,7 @@ export async function handleApiRequest(
         if (method === 'GET' && path === '/api/admin/access/income') {
           const rows = eligible.map(b => ({
             id: b.id, code: b.bookingCode, paidAt: b.paymentVerifiedAt || b.createdAt,
-            route: b.route, busName:b.busName, busPoName:b.busPoName, busVehicleCode:b.busVehicleCode||b.busCodeNumber, departureTime:b.departureTime, gross: b.totalPrice, commission: b.commissionAmount ?? 0,
+            route: b.route, busName:b.busName, busPoName:b.busPoName, busVehicleCode:b.busVehicleCode||b.busCodeNumber, departureTime:b.departureTime, paymentMethod:b.paymentMethod, paymentConductorName:b.paymentConductorName, tokenSeatsConsumed:b.tokenSeatsConsumed, gross: b.totalPrice, commission: b.commissionAmount ?? 0,
             net: b.netBusRevenue ?? b.totalPrice - (b.commissionAmount ?? 0),
           }));
           const totals = rows.reduce((t, b) => ({ gross: t.gross + b.gross, commission: t.commission + b.commission, net: t.net + b.net }), { gross: 0, commission: 0, net: 0 });
@@ -3967,6 +3970,7 @@ export async function handleApiRequest(
         }
 
         if (decision === 'paid') {
+          if(target.doorPayment && !isBookingPaymentSettled(target))return {ok:false,status:409,error:'Booking pintu bus harus disahkan kenek melalui metode CASH/TRANSFER.'};
           const code = await settleOrderAsPaid(data, target, auth.caller.email);
           await store.markSeatLocksPaid({
             routeId: target.routeId,
