@@ -1,4 +1,3 @@
-import { VehicleFields, vehicleDraft } from './VehicleFields.tsx';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
@@ -1083,8 +1082,11 @@ function BusesSection({
   busy: boolean;
   onMutate: (url: string, method: 'POST' | 'PUT' | 'DELETE', body: unknown, msg: string) => Promise<unknown>;
 }) {
-  const [vehicle,setVehicle]=useState(vehicleDraft());
-  const name=vehicle.poName,codeNumber=vehicle.vehicleCode;
+  const [name, setName] = useState('');
+  const [codeNumber, setCodeNumber] = useState('');
+  const [poName,setPoName]=useState('');
+  const [vehicleCode,setVehicleCode]=useState('');
+  const [busSchedules,setBusSchedules]=useState(DEFAULT_SCHEDULES);
   const [seatCount, setSeatCount] = useState('20');
   const [seatLayout, setSeatLayout] = useState<SeatLayoutType>('2-2');
   const [ownerBossId, setOwnerBossId] = useState(overview.bosses[0]?.id || '');
@@ -1098,21 +1100,22 @@ function BusesSection({
       '/api/admin/buses',
       'POST',
       {
-        ...vehicle,
         name,
         codeNumber,
+        poName,vehicleCode,
         seatCount: Number(seatCount) || 20,
         seatLayout,
         ownerBossId: ownerBossId || null,
         conductorName,
         conductorEmail: conductorEmail.trim().toLowerCase() || CENTRAL_ADMIN_EMAIL,
         conductorPhone,
-        schedules: DEFAULT_SCHEDULES,
+        schedules: busSchedules,
       },
       `Armada ${name} berhasil ditambahkan.`,
     );
     if (ok) {
-      setVehicle(vehicleDraft());
+      setName('');
+      setCodeNumber('');setPoName('');setVehicleCode('');setBusSchedules(DEFAULT_SCHEDULES);
       setConductorName('');
       setConductorEmail('');
       setConductorPhone('');
@@ -1129,7 +1132,30 @@ function BusesSection({
           <Plus className="h-4 w-4 text-orange-400" />
           <span>Tambah Unit Bus Baru</span>
         </h2>
-        <VehicleFields value={vehicle} onChange={setVehicle}/>
+        <label className="block text-xs text-slate-300">Nama PO<input className="w-full rounded-lg bg-slate-900 border border-white/15 p-2 text-white" value={poName} onChange={e=>setPoName(e.target.value)} placeholder="Asli Prima"/></label>
+        <label className="block text-xs text-slate-300">Kode PO / kendaraan<input className="w-full rounded-lg bg-slate-900 border border-white/15 p-2 text-white" value={vehicleCode} onChange={e=>setVehicleCode(e.target.value)} placeholder="AP.128"/></label>
+        <div>
+          <label className="block text-[11px] text-slate-300 mb-1">Nama Bus</label>
+          <input
+            type="text"
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="Misal: M3CAR Executive 02"
+            className="min-h-[40px] w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
+          />
+        </div>
+        <div>
+          <label className="block text-[11px] text-slate-300 mb-1">Nomor / Plat Bus</label>
+          <input
+            type="text"
+            required
+            value={codeNumber}
+            onChange={(e) => setCodeNumber(e.target.value)}
+            placeholder="Misal: M3C-02 · A 9012 KL"
+            className="min-h-[40px] w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
+          />
+        </div>
         <div className="grid grid-cols-2 gap-2">
           <div>
             <label className="block text-[11px] text-slate-300 mb-1">Jumlah Kursi</label>
@@ -1202,6 +1228,7 @@ function BusesSection({
             className="min-h-[40px] w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
           />
         </div>
+        <div className="space-y-2"><p className="text-xs text-slate-300">Jam keberangkatan (WIB)</p>{busSchedules.map((s,i)=><div key={i} className="flex gap-2 items-center"><input type="time" required value={s.time} className="bg-slate-900 text-white rounded p-2" onChange={e=>setBusSchedules(old=>old.map((v,j)=>j===i?{...v,time:e.target.value,label:e.target.value+' WIB'}:v))}/><label className="text-xs"><input type="checkbox" checked={s.active} onChange={e=>setBusSchedules(old=>old.map((v,j)=>j===i?{...v,active:e.target.checked}:v))}/> Aktif</label></div>)}</div>
         <button
           type="submit"
           disabled={busy}
@@ -1212,7 +1239,6 @@ function BusesSection({
       </form>
 
       <div className="xl:col-span-8 space-y-4">
-        <div className="overflow-x-auto"><table className="w-full text-xs text-left text-slate-300"><thead><tr>{['PO','Kode','Plat','Rute','Status'].map(h=><th key={h} className="p-2">{h}</th>)}</tr></thead><tbody>{overview.buses.map(b=><tr key={b.id}><td className="p-2">{b.poName||b.name}</td><td>{b.vehicleCode||b.codeNumber}</td><td>{b.plateNumber||'-'}</td><td>{b.routeOrigin||'-'} - {b.routeDestination||'-'}</td><td>{b.active?'AKTIF':'NONAKTIF'}</td></tr>)}</tbody></table></div>
         {overview.buses.map((bus) => (
           <BusUnitCard
             key={bus.id}
@@ -1255,8 +1281,9 @@ function BusUnitCard({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
         <div>
           <h3 className="font-display text-base font-bold text-white">{draft.name}</h3>
+          <p className="text-xs text-slate-300">Berangkat: {draft.schedules.filter(s=>s.active).map(s=>s.time).join(', ')} WIB</p>
           <p className="text-xs text-slate-400 tabular-nums">
-            {draft.codeNumber} · {draft.seatCount} Kursi ({draft.seatLayout}) ·{' '}
+            {draft.poName||'-'} · {draft.vehicleCode||draft.codeNumber} · {draft.seatCount} Kursi ({draft.seatLayout}) ·{' '}
             <span className="font-mono font-semibold text-emerald-400">
               Saldo: {formatRupiah(bus.walletBalance ?? 0)}
             </span>
@@ -1299,7 +1326,26 @@ function BusUnitCard({
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <VehicleFields value={vehicleDraft(draft)} onChange={v=>setDraft({...draft,...v,name:v.poName,codeNumber:v.vehicleCode})}/>
+        <label className="block text-xs text-slate-400">Nama PO<input className="w-full rounded-lg border border-white/15 bg-slate-900 p-2 text-white" value={draft.poName||''} onChange={e=>setDraft({...draft,poName:e.target.value})}/></label>
+        <label className="block text-xs text-slate-400">Kode PO / kendaraan<input className="w-full rounded-lg border border-white/15 bg-slate-900 p-2 text-white" value={draft.vehicleCode||''} onChange={e=>setDraft({...draft,vehicleCode:e.target.value})}/></label>
+        <div>
+          <label className="block text-[11px] text-slate-400 mb-1">Nama Bus</label>
+          <input
+            type="text"
+            value={draft.name}
+            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+            className="min-h-[38px] w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
+          />
+        </div>
+        <div>
+          <label className="block text-[11px] text-slate-400 mb-1">Nomor / Plat</label>
+          <input
+            type="text"
+            value={draft.codeNumber}
+            onChange={(e) => setDraft({ ...draft, codeNumber: e.target.value })}
+            className="min-h-[38px] w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
+          />
+        </div>
         <div className="grid grid-cols-2 gap-2">
           <div>
             <label className="block text-[11px] text-slate-400 mb-1">Kursi</label>
