@@ -782,7 +782,7 @@ export class FirestoreRestStore implements StoreAdapter {
         if(meta)writes.push({update:{name:this.docResourceName('backups',meta.id),fields:toFsFields({recordCounts:{...meta.recordCounts,bookings:b.bookingCount}})},updateMask:{fieldPaths:['recordCounts']},currentDocument:{exists:true}});
       }
     }
-    for(const lock of locks)if(typeof lock.orderId==='string'&&identifiers.has(lock.orderId.toUpperCase()))writes.push({delete:this.docResourceName('seat_locks',String(lock.__docId))});
+    for(const lock of locks)if(typeof lock.orderId==='string'&&identifiers.has(lock.orderId.toUpperCase())){const old=await this.readVersioned('seat_locks',String(lock.__docId),token);if(old&&fromFsFields(old.fields).orderId===lock.orderId)writes.push({delete:this.docResourceName('seat_locks',String(lock.__docId)),currentDocument:{updateTime:old.updateTime}});}
     const refills=refillRows.filter(r=>r.email===email);
     for(const r of refills)writes.push({delete:this.docResourceName('bus_token_refills',String(r.__docId))});
     if(quota)writes.push({delete:this.docResourceName('bus_region_tokens',id)});
@@ -1136,10 +1136,12 @@ export class FirestoreRestStore implements StoreAdapter {
       });
     }
 
-    writes.push(this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence));
+    const revision=randomHex(16);
+    writes.push(this.versionedWrite('bus_state_fence','global',{revision},fence));
     if(writes.length>400)throw new RegionQuotaError('Operasi terlalu besar untuk commit atomik; tidak ada data diubah.');
     await this.commitWrites(writes, token);
-    this.stateFences.set(next,await this.readVersioned('bus_state_fence','global',token));
+    const committedFence=await this.readVersioned('bus_state_fence','global',token);
+    if(fromFsFields(committedFence?.fields).revision===revision)this.stateFences.set(next,committedFence);else this.stateFences.delete(next);
     this.bookingBaselines.set(next,new Map(next.bookings.map(b=>[b.id,cleanPlain(b)])));
     for (const [k, v] of nextCacheEntries.entries()) {
       this.lastKnownDocs.set(k, v);
@@ -1265,46 +1267,29 @@ export class FirestoreRestStore implements StoreAdapter {
     }
   }
 
-  async markSeatLocksPaid(params: {
-    routeId: string;
-    date: string;
-    departureTime: string;
-    seatNumbers: number[];
-    orderId: string;
-  }): Promise<void> {
-    const token = await this.getToken();
-    const nowIso = new Date().toISOString();
-    const writes = params.seatNumbers.map((seat) => {
-      const docId = this.seatLockDocId(params.routeId, params.date, params.departureTime, seat);
-      return {
-        update: {
-          name: this.docResourceName('seat_locks', docId),
-          fields: toFsFields({
-            id: docId,
-            routeId: params.routeId,
-            date: params.date,
-            departureTime: params.departureTime,
-            seatNumber: seat,
-            orderId: params.orderId,
-            status: 'paid',
-            holdExpiresAt: '2099-12-31T23:59:59.000Z',
-            updatedAt: nowIso,
-          }),
-        },
-      };
-    });
-    await this.commitWrites(writes, token);
+  async markSeatLocksPaid(params: {routeId:string;date:string;departureTime:string;seatNumbers:number[];orderId:string}):Promise<void>{
+    const token=await this.getToken();
+    const writes:Array<Record<string,unknown>>=[];
+    for(const seat of params.seatNumbers){
+      const id=this.seatLockDocId(params.routeId,params.date,params.departureTime,seat);
+      const old=await this.readVersioned('seat_locks',id,token);
+      if(!old)continue;
+      const fields=fromFsFields(old.fields);
+      if(fields.orderId!==params.orderId)throw new RegionQuotaError('Kursi sudah dipakai pesanan lain.');
+      writes.push(this.versionedWrite('seat_locks',id,{...fields,status:'paid',holdExpiresAt:'2099-12-31T23:59:59.000Z',updatedAt:new Date().toISOString()},old));
+    }
+    await this.commitWrites(writes,token);
   }
-
-  async releaseSeatLocks(params: SeatLockReleaseParams): Promise<void> {
-    const token = await this.getToken();
-    const writes = params.seatNumbers.map((seat) => ({
-      delete: this.docResourceName(
-        'seat_locks',
-        this.seatLockDocId(params.routeId, params.date, params.departureTime, seat),
-      ),
-    }));
-    await this.commitWrites(writes, token).catch(() => undefined);
+  async releaseSeatLocks(params:SeatLockReleaseParams):Promise<void>{
+    const token=await this.getToken();
+    const writes:Array<Record<string,unknown>>=[];
+    for(const seat of params.seatNumbers){
+      const id=this.seatLockDocId(params.routeId,params.date,params.departureTime,seat);
+      const old=await this.readVersioned('seat_locks',id,token);
+      if(!old|| (params.orderId&&fromFsFields(old.fields).orderId!==params.orderId))continue;
+      writes.push({delete:this.docResourceName('seat_locks',id),currentDocument:{updateTime:old.updateTime}});
+    }
+    await this.commitWrites(writes,token);
   }
 
   async saveBackupPayload(backupId: string, jsonText: string,snapshot?:StoreData): Promise<void> {
@@ -1312,6 +1297,7 @@ export class FirestoreRestStore implements StoreAdapter {
     if(!snapshot||!this.stateFences.has(snapshot))throw new RegionQuotaError('Snapshot tidak sah.');
     const fence=this.stateFences.get(snapshot)??null;
     const docId = safeDocId(backupId);
+    const revision=randomHex(16);
     await this.commitWrites(
       [
         {
@@ -1324,11 +1310,12 @@ export class FirestoreRestStore implements StoreAdapter {
             }),
           },
         },
-        this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence),
+        this.versionedWrite('bus_state_fence','global',{revision},fence),
       ],
       token,
     );
-    this.stateFences.set(snapshot,await this.readVersioned('bus_state_fence','global',token));
+    const committedFence=await this.readVersioned('bus_state_fence','global',token);
+    if(fromFsFields(committedFence?.fields).revision===revision)this.stateFences.set(snapshot,committedFence);else this.stateFences.delete(snapshot);
   }
 
   async readBackupPayload(backupId: string): Promise<string | null> {
