@@ -796,7 +796,7 @@ export default function ConductorDashboard({
                       <td className="px-4 py-3">
                         <p className="font-mono text-[11px] font-semibold text-orange-300">
                           {b.bookingCode || b.id}
-                        </p><p className="text-xs text-slate-300">{b.busPoName||b.busName||'-'} - {b.busVehicleCode||b.busCodeNumber||'-'} · Plat: {b.busPlateNumber||'-'}</p><p className="text-xs text-slate-400">{b.route} · Kenek: {b.busConductorName||'-'}</p>
+                        </p><p className="text-xs text-slate-300">{[b.busPoName,b.busName,b.busVehicleCode||b.busCodeNumber].filter(Boolean).join(' · ')} · {b.departureTime} WIB</p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                           <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
                             SUDAH BAYAR
