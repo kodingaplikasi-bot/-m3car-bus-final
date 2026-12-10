@@ -91,7 +91,7 @@ const NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboa
   { id: 'buses', label: 'Manajemen Bus', icon: Bus },
   { id: 'pricing', label: 'Manajemen Harga', icon: DollarSign },
   { id: 'bosses', label: 'Manajemen Bos Bus', icon: Users },
-  { id: 'qr', label: 'Manajemen QR Bayar', icon: QrCode },
+  { id: 'qr', label: 'QR Top-up / Lama (Bukan Tiket Baru)', icon: QrCode },
   { id: 'transactions', label: 'Transaksi & Pemulihan', icon: Search },
   { id: 'reports', label: 'Laporan PDF', icon: FileText },
   { id: 'settings', label: 'Pengaturan Umum', icon: Settings },
