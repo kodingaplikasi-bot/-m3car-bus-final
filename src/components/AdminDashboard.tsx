@@ -1,3 +1,4 @@
+import { VehicleFields, vehicleDraft } from './VehicleFields.tsx';
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
@@ -1082,8 +1083,8 @@ function BusesSection({
   busy: boolean;
   onMutate: (url: string, method: 'POST' | 'PUT' | 'DELETE', body: unknown, msg: string) => Promise<unknown>;
 }) {
-  const [name, setName] = useState('');
-  const [codeNumber, setCodeNumber] = useState('');
+  const [vehicle,setVehicle]=useState(vehicleDraft());
+  const name=vehicle.poName,codeNumber=vehicle.vehicleCode;
   const [seatCount, setSeatCount] = useState('20');
   const [seatLayout, setSeatLayout] = useState<SeatLayoutType>('2-2');
   const [ownerBossId, setOwnerBossId] = useState(overview.bosses[0]?.id || '');
@@ -1097,6 +1098,7 @@ function BusesSection({
       '/api/admin/buses',
       'POST',
       {
+        ...vehicle,
         name,
         codeNumber,
         seatCount: Number(seatCount) || 20,
@@ -1110,8 +1112,7 @@ function BusesSection({
       `Armada ${name} berhasil ditambahkan.`,
     );
     if (ok) {
-      setName('');
-      setCodeNumber('');
+      setVehicle(vehicleDraft());
       setConductorName('');
       setConductorEmail('');
       setConductorPhone('');
@@ -1128,28 +1129,7 @@ function BusesSection({
           <Plus className="h-4 w-4 text-orange-400" />
           <span>Tambah Unit Bus Baru</span>
         </h2>
-        <div>
-          <label className="block text-[11px] text-slate-300 mb-1">Nama Bus</label>
-          <input
-            type="text"
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Misal: M3CAR Executive 02"
-            className="min-h-[40px] w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] text-slate-300 mb-1">Nomor / Plat Bus</label>
-          <input
-            type="text"
-            required
-            value={codeNumber}
-            onChange={(e) => setCodeNumber(e.target.value)}
-            placeholder="Misal: M3C-02 · A 9012 KL"
-            className="min-h-[40px] w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
-          />
-        </div>
+        <VehicleFields value={vehicle} onChange={setVehicle}/>
         <div className="grid grid-cols-2 gap-2">
           <div>
             <label className="block text-[11px] text-slate-300 mb-1">Jumlah Kursi</label>
@@ -1232,6 +1212,7 @@ function BusesSection({
       </form>
 
       <div className="xl:col-span-8 space-y-4">
+        <div className="overflow-x-auto"><table className="w-full text-xs text-left text-slate-300"><thead><tr>{['PO','Kode','Plat','Rute','Status'].map(h=><th key={h} className="p-2">{h}</th>)}</tr></thead><tbody>{overview.buses.map(b=><tr key={b.id}><td className="p-2">{b.poName||b.name}</td><td>{b.vehicleCode||b.codeNumber}</td><td>{b.plateNumber||'-'}</td><td>{b.routeOrigin||'-'} - {b.routeDestination||'-'}</td><td>{b.active?'AKTIF':'NONAKTIF'}</td></tr>)}</tbody></table></div>
         {overview.buses.map((bus) => (
           <BusUnitCard
             key={bus.id}
@@ -1318,24 +1299,7 @@ function BusUnitCard({
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div>
-          <label className="block text-[11px] text-slate-400 mb-1">Nama Bus</label>
-          <input
-            type="text"
-            value={draft.name}
-            onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-            className="min-h-[38px] w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
-          />
-        </div>
-        <div>
-          <label className="block text-[11px] text-slate-400 mb-1">Nomor / Plat</label>
-          <input
-            type="text"
-            value={draft.codeNumber}
-            onChange={(e) => setDraft({ ...draft, codeNumber: e.target.value })}
-            className="min-h-[38px] w-full rounded-lg border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
-          />
-        </div>
+        <VehicleFields value={vehicleDraft(draft)} onChange={v=>setDraft({...draft,...v,name:v.poName,codeNumber:v.vehicleCode})}/>
         <div className="grid grid-cols-2 gap-2">
           <div>
             <label className="block text-[11px] text-slate-400 mb-1">Kursi</label>
