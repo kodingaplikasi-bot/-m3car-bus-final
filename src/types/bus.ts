@@ -256,7 +256,7 @@ export interface SecondaryPaymentDestination {
 export interface BookingRecord {
   id: string; // Order ID (ORD-...) for new orders or legacy M3C-... ID
   txId: string;
-  bookingCode: string | null; // Strictly null until server-verified PAID
+  bookingCode: string | null; // Door booking code issued at reservation; not a boarding authorization.
   qrToken: string | null; // Strictly null until server-verified PAID
   passengerName: string;
   whatsapp: string;
@@ -287,6 +287,10 @@ export interface BookingRecord {
   secondaryPaymentEmail?: string;
   regionSlot?: number;
   tokenConsumed?: boolean;
+  doorPayment?: boolean;
+  paymentMethod?: 'CASH' | 'TRANSFER';
+  paymentConductorName?: string;
+  tokenSeatsConsumed?: number;
   paymentQrLabel?: string;
   status: 'booked' | 'checked_in';
   paymentStatus: PaymentStatus;
