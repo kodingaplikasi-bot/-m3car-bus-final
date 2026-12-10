@@ -11,7 +11,11 @@ export default defineConfig(() => {
     try {
       const raw = JSON.parse(fs.readFileSync(localFirebasePath, 'utf8'));
       if (raw && typeof raw === 'object') {
-        localFirebaseFallback = raw as Record<string, string>;
+        // Only Firebase Web SDK fields may enter the browser bundle.
+        const publicKeys = ['apiKey', 'authDomain', 'projectId', 'storageBucket', 'messagingSenderId', 'appId', 'firestoreDatabaseId'];
+        for (const key of publicKeys) {
+          if (typeof raw[key] === 'string') localFirebaseFallback[key] = raw[key];
+        }
       }
     } catch {
       localFirebaseFallback = {};
