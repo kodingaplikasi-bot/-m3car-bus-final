@@ -180,6 +180,21 @@ export default function App() {
   const [loadingManifest, setLoadingManifest] = useState<boolean>(false);
 
   const [activeTicket, setActiveTicket] = useState<BookingRecord | null>(null);
+  const activeTicketId=activeTicket?.id;
+  const activeTicketPending=activeTicket?.doorPayment===true&&activeTicket.paymentStatus==='pending';
+  useEffect(()=>{
+    if(!activeTicketId||!activeTicketPending)return;
+    let alive=true;
+    const refresh=async()=>{try{
+      const r=await fetch('/api/payments/'+encodeURIComponent(activeTicketId)+'/status',{cache:'no-store'});
+      if(!r.ok)return;
+      const j=await r.json();
+      if(alive&&j.booking&&j.booking.id===activeTicketId)setActiveTicket(prev=>prev?.id===activeTicketId?j.booking:prev);
+    }catch{/* keep current booking and retry */}};
+    const timer=setInterval(()=>void refresh(),5000);
+    void refresh();
+    return()=>{alive=false;clearInterval(timer);};
+  },[activeTicketId,activeTicketPending]);
   const [lookupOpen, setLookupOpen] = useState<boolean>(false);
 
   // Kemas kini portal apabila pengguna menggunakan Back/Forward
