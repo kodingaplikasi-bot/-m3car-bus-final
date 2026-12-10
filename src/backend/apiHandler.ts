@@ -33,6 +33,7 @@ import type {
   RouteDefinition,
   ScheduleSlot,
   SeatBlockRule,
+  SecondaryPaymentDestination,
   SeatLayoutType,
   SeatsSnapshotResponse,
   SegmentFareRule,
@@ -418,6 +419,27 @@ function markOrderUnpaidInvalid(
   if (gatewayStatus) order.gatewayStatus = gatewayStatus;
 }
 
+// EMV QRIS static payload: validate TLV structure and CRC; merchant ownership still requires external verification.
+function validStaticQris(payload: string): boolean {
+  if (!payload.startsWith('000201') || !/6304[0-9A-Fa-f]{4}$/.test(payload)) return false;
+  const fields = new Map<string,string>();
+  let pos = 0;
+  while (pos < payload.length) {
+    const tag = payload.slice(pos,pos+2), len = payload.slice(pos+2,pos+4);
+    if (!/^\d{2}$/.test(tag) || !/^\d{2}$/.test(len) || fields.has(tag)) return false;
+    const n = Number(len);
+    if (pos+4+n > payload.length) return false;
+    fields.set(tag,payload.slice(pos+4,pos+4+n)); pos+=4+n;
+  }
+  if (fields.get('01') !== '11' || fields.get('53') !== '360' || fields.get('58') !== 'ID' || fields.has('54')) return false;
+  let crc = 0xffff;
+  for (const byte of new TextEncoder().encode(payload.slice(0,-4))) {
+    crc ^= byte << 8;
+    for (let j=0;j<8;j++) crc = ((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
+  }
+  return crc.toString(16).padStart(4,'0').toUpperCase() === payload.slice(-4).toUpperCase();
+}
+
 function getActivePaymentQr(store: StoreData): PaymentQrConfig | null {
   return store.paymentQrHistory.find((q) => q.active && q.verified) ?? null;
 }
@@ -467,7 +489,7 @@ function getBlockedSeatsMap(
 }
 
 function buildPublicConfig(store: StoreData, env: AppEnv): PublicSystemConfig {
-  const activeQr = getActivePaymentQr(store);
+  const activeQr = null as PaymentQrConfig | null; // Ticket payments are bound to the registered secondary admin at checkout.
   return {
     routes: store.routes.filter((r) => r.active),
     buses: store.buses
@@ -1117,7 +1139,7 @@ export async function handleApiRequest(
 
     if (method === 'GET' && path === '/api/payment-qr/active') {
       const data = await store.readState();
-      const activeQr = getActivePaymentQr(data);
+      const activeQr = null as PaymentQrConfig | null;
       return jsonResponse({
         activePaymentQr: activeQr
           ? {
@@ -1266,7 +1288,14 @@ export async function handleApiRequest(
           };
         }
 
-        const bus = data.buses.find((b) => b.id === route.busId) ?? data.buses[0];
+        const bus = data.buses.find((b) => b.id === route.busId);
+        if (!bus || !bus.active) return { ok: false, statusCode: 400, error: 'Armada tidak aktif.' };
+        const receiver = (bus.ownerBossEmail || '').trim().toLowerCase();
+        const receiverRole = receiver ? await store.getSecondaryAdmin(receiver) : null;
+        const destination = receiverRole?.active ? await store.getSecondaryPayment(receiver) : null;
+        if (!destination || (!destination.qrPayload && !destination.accountNumber)) {
+          return { ok: false, statusCode: 503, error: 'Rekening / QRIS Admin Kedua untuk bus ini belum tersedia. Jangan melakukan pembayaran.' };
+        }
         if (source === 'kondektur') {
           if (
             conductorCaller &&
@@ -1360,7 +1389,6 @@ export async function handleApiRequest(
         const totalPrice = uniqueSeats.length * fare.pricePerSeat;
         const commissionAmount = uniqueSeats.length * fare.commissionPerSeat;
         const netBusRevenue = totalPrice - commissionAmount;
-        const activePaymentQr = getActivePaymentQr(data);
         const now = new Date();
         const holdExpiresAt = new Date(now.getTime() + PAYMENT_HOLD_MINUTES * 60_000).toISOString();
 
@@ -1411,8 +1439,9 @@ export async function handleApiRequest(
           commissionAmount,
           netBusRevenue,
           totalPrice,
-          paymentQrId: activePaymentQr?.id || DEFAULT_PAYMENT_QR.id,
-          paymentQrLabel: activePaymentQr?.label || 'QRIS Resmi M3CAR BUS',
+          secondaryPayment: { ...destination },
+          secondaryPaymentEmail: receiver,
+          paymentQrLabel: 'Pembayaran Admin Kedua',
           status: 'booked',
           paymentStatus: 'pending',
           paymentHoldExpiresAt: holdExpiresAt,
@@ -1500,6 +1529,7 @@ export async function handleApiRequest(
       if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
 
       const order = preCheck.order;
+      if (order.secondaryPayment) return jsonResponse({ error: 'Gunakan rekening / QRIS Admin Kedua yang tertera pada pesanan.' }, 409);
       const snapScriptUrl = `${getMidtransSnapBaseUrl(env)}/snap/snap.js`;
       const clientKey = getMidtransClientKey(env) || null;
       const mode: 'sandbox' | 'production' = isMidtransProduction(env) ? 'production' : 'sandbox';
@@ -1634,7 +1664,7 @@ export async function handleApiRequest(
       if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
 
       const serverKey = getMidtransServerKey(env);
-      if (serverKey && preCheck.booking.paymentStatus === 'pending') {
+      if (serverKey && !preCheck.booking.secondaryPayment && preCheck.booking.paymentStatus === 'pending') {
         try {
           const authHeader = stringToBase64(`${serverKey}:`);
           const gwRes = await fetch(
@@ -2083,6 +2113,7 @@ export async function handleApiRequest(
         const order = data.bookings.find((b) => !b.archived && b.id.toUpperCase() === orderId);
         if (!order) return { ok: false, status: 404, error: 'Order tidak ditemukan.' };
 
+        if (order.secondaryPayment) return { ok: false, status: 409, error: 'Pembayaran langsung Admin Kedua memerlukan verifikasi mutasi rekening; gateway umum tidak boleh menyelesaikan pesanan ini.' };
         if (grossAmountNum !== order.totalPrice) {
           return {
             ok: false,
@@ -2982,7 +3013,7 @@ export async function handleApiRequest(
 
     // BUS administration: primary controls operations; secondary sees income only.
     // Never promote a delegated administrator to the existing financial/full-admin role.
-    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor' || path === '/api/admin/access/income' || path === '/api/admin/access/income/hide') {
+    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor' || path === '/api/admin/access/income' || path === '/api/admin/access/income/hide' || path === '/api/admin/access/payment') {
       const caller = await resolveCaller(request, env, options);
       if (!caller?.emailVerified) return jsonResponse({ error: 'Login Google terverifikasi wajib.' }, 401);
       const primary = caller.isAdmin && caller.emailLower === CENTRAL_ADMIN_EMAIL.toLowerCase();
@@ -2990,14 +3021,30 @@ export async function handleApiRequest(
       const secondary = secondaryRecord?.active === true;
       if (!primary && !secondary) return jsonResponse({ error: 'Akses admin BUS ditolak.' }, 403);
       const validEmail = (email: string) => email.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-      if (path === '/api/admin/access/income' || path === '/api/admin/access/income/hide') {
+      if (path === '/api/admin/access/payment') {
+        if (!secondary) return jsonResponse({ error: 'Hanya Admin Kedua pemilik rekening yang berhak mengubah rekening / QRIS sendiri.' }, 403);
+        if (method === 'GET') return jsonResponse({ destination: await store.getSecondaryPayment(caller.emailLower) });
+        if (method !== 'PUT') return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
+        const body = await parseJsonBody(request);
+        const field = (key: string) => typeof body[key] === 'string' ? (body[key] as string).trim() : '';
+        const destination: SecondaryPaymentDestination = { bankName: field('bankName'), accountNumber: field('accountNumber'), accountHolder: field('accountHolder'), qrPayload: field('qrPayload') };
+        const hasBank = Boolean(destination.bankName || destination.accountNumber || destination.accountHolder);
+        if ((hasBank && (!destination.bankName || !/^[0-9]{5,30}$/.test(destination.accountNumber) || !destination.accountHolder)) ||
+            (!hasBank && !destination.qrPayload) || destination.bankName.length > 80 || destination.accountHolder.length > 100 ||
+            (destination.qrPayload && (destination.qrPayload.length > 1000 || !validStaticQris(destination.qrPayload)))) {
+          return jsonResponse({ error: 'Lengkapi nama bank, nomor rekening, nama pemilik atau QRIS statis yang sah.' }, 400);
+        }
+        await store.setSecondaryPayment(caller.emailLower, destination);
+        return jsonResponse({ ok: true });
+      }
+      if (path === '/api/admin/access/income/hide') return jsonResponse({ error: 'Riwayat transaksi dan komisi tidak boleh dihapus.' }, 403);
+      if (path === '/api/admin/access/income') {
         if (!secondary) return jsonResponse({ error: 'Halaman ini khusus Admin Kedua.' }, 403);
         const data = await store.readState();
         // Revenue is limited to the booking's recorded owner email unless the primary
         // explicitly grants visibility of all BUS income. Never return customer PII.
         const eligible = data.bookings.filter(b => isBookingPaymentSettled(b) &&
-          (secondaryRecord?.allBusIncome === true || (b.ownerBossEmail || '').trim().toLowerCase() === caller.emailLower));
-        const hidden = new Set(await store.listHiddenIncome(caller.emailLower));
+          (secondaryRecord?.allBusIncome === true || (b.secondaryPaymentEmail || b.ownerBossEmail || '').trim().toLowerCase() === caller.emailLower));
         if (method === 'GET' && path === '/api/admin/access/income') {
           const rows = eligible.map(b => ({
             id: b.id, code: b.bookingCode, paidAt: b.paymentVerifiedAt || b.createdAt,
@@ -3005,15 +3052,7 @@ export async function handleApiRequest(
             net: b.netBusRevenue ?? b.totalPrice - (b.commissionAmount ?? 0),
           }));
           const totals = rows.reduce((t, b) => ({ gross: t.gross + b.gross, commission: t.commission + b.commission, net: t.net + b.net }), { gross: 0, commission: 0, net: 0 });
-          return jsonResponse({ totals, scope: secondaryRecord?.allBusIncome ? 'all_bus' : 'own_email', rows: rows.filter(b => !hidden.has(b.id)).sort((a,b) => b.paidAt.localeCompare(a.paidAt)) });
-        }
-        if (method === 'PUT' && path === '/api/admin/access/income/hide') {
-          const body = await parseJsonBody(request);
-          const ids = Array.isArray(body.ids) ? [...new Set(body.ids.filter((id): id is string => typeof id === 'string'))] : [];
-          const allowed = new Set(eligible.map(b => b.id));
-          if (!ids.length || ids.length > 200 || ids.some(id => !allowed.has(id))) return jsonResponse({ error: 'Riwayat tidak valid atau di luar akses.' }, 400);
-          await store.hideIncome(caller.emailLower, ids);
-          return jsonResponse({ ok: true });
+          return jsonResponse({ totals, scope: secondaryRecord?.allBusIncome ? 'all_bus' : 'own_email', rows: rows.sort((a,b) => b.paidAt.localeCompare(a.paidAt)) });
         }
         return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
       }
