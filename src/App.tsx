@@ -29,7 +29,6 @@ import BosDashboard from './components/BosDashboard.tsx';
 import ConductorAuthGate from './components/ConductorAuthGate.tsx';
 import ConductorDashboard from './components/ConductorDashboard.tsx';
 import PassengerDashboard from './components/PassengerDashboard.tsx';
-import PaymentGateModal from './components/PaymentGateModal.tsx';
 import TicketLookupModal from './components/TicketLookupModal.tsx';
 import TicketModal from './components/TicketModal.tsx';
 
@@ -181,7 +180,6 @@ export default function App() {
   const [loadingManifest, setLoadingManifest] = useState<boolean>(false);
 
   const [activeTicket, setActiveTicket] = useState<BookingRecord | null>(null);
-  const [activePendingOrder, setActivePendingOrder] = useState<BookingRecord | null>(null);
   const [lookupOpen, setLookupOpen] = useState<boolean>(false);
 
   // Kemas kini portal apabila pengguna menggunakan Back/Forward
@@ -382,13 +380,7 @@ export default function App() {
   ]);
 
   const handleBookingSuccess = (booking: BookingRecord) => {
-    if (isSettledBooking(booking)) {
-      setActivePendingOrder(null);
-      setActiveTicket(booking);
-    } else {
-      setActiveTicket(null);
-      setActivePendingOrder(booking);
-    }
+    setActiveTicket(booking);
 
     fetchSeats();
 
@@ -596,31 +588,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Gerbang Pembayaran — Kode booking baru terbit setelah server memverifikasi PAID */}
-      <PaymentGateModal
-        order={activePendingOrder}
-        activePaymentQr={publicConfig?.activePaymentQr ?? null}
-        paymentGateway={publicConfig?.paymentGateway ?? null}
-        onClose={() => setActivePendingOrder(null)}
-        onPaymentVerified={(paidBooking) => {
-          setActivePendingOrder(null);
-          setActiveTicket(paidBooking);
-          fetchSeats();
-
-          if (busRole === 'kondektur' && conductorToken) {
-            fetchManifest(conductorToken);
-          }
-        }}
-        onOrderInvalidated={() => {
-          fetchSeats();
-
-          if (busRole === 'kondektur' && conductorToken) {
-            fetchManifest(conductorToken);
-          }
-        }}
-      />
-
-      {/* E-Tiket + Unique QR Modal (hanya untuk tiket berstatus PAID) */}
       <TicketModal
         booking={activeTicket}
         onClose={() => setActiveTicket(null)}
@@ -633,11 +600,7 @@ export default function App() {
         onSelectTicket={(b) => {
           setLookupOpen(false);
 
-          if (isSettledBooking(b)) {
-            setActiveTicket(b);
-          } else {
-            setActivePendingOrder(b);
-          }
+          setActiveTicket(b);
         }}
       />
     </div>
