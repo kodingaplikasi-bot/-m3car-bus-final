@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import QRCode from 'qrcode';
 import {
   ChevronDown,
   ChevronUp,
   Eye,
   EyeOff,
-  QrCode,
   RotateCcw,
   ZoomIn,
   ZoomOut,
@@ -117,33 +115,7 @@ export default function PassengerDashboard({
   });
   const [roofOpen, setRoofOpen] = useState(true);
   const [controlsCollapsed, setControlsCollapsed] = useState(false);
-  const [paymentQrDataUrl, setPaymentQrDataUrl] = useState('');
-  const [showPaymentQr, setShowPaymentQr] = useState(false);
 
-  const activePaymentQr = publicConfig?.activePaymentQr ?? null;
-
-  useEffect(() => {
-    if (!activePaymentQr?.qrPayload) {
-      setPaymentQrDataUrl('');
-      return;
-    }
-    let alive = true;
-    QRCode.toDataURL(activePaymentQr.qrPayload, {
-      width: 180,
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: { dark: '#0B1120', light: '#FFFFFF' },
-    })
-      .then((url) => {
-        if (alive) setPaymentQrDataUrl(url);
-      })
-      .catch(() => {
-        if (alive) setPaymentQrDataUrl('');
-      });
-    return () => {
-      alive = false;
-    };
-  }, [activePaymentQr?.qrPayload]);
 
   const seatStatusMap = useMemo(() => {
     const map = new Map<number, PublicSeatState['status']>();
@@ -201,10 +173,10 @@ export default function PassengerDashboard({
       if (prev.includes(seatNumber)) {
         return prev.filter((n) => n !== seatNumber);
       }
-      if (prev.length >= settings.maxSeatsPerBooking) {
+      if (prev.length >= Math.min(2,settings.maxSeatsPerBooking)) {
         setFeedback({
           type: 'info',
-          message: `Maksimal ${settings.maxSeatsPerBooking} kursi per transaksi sesuai kebijakan aktif.`,
+          message: `Maksimal ${Math.min(2,settings.maxSeatsPerBooking)} kursi per transaksi sesuai kebijakan aktif.`,
         });
         return prev;
       }
@@ -835,44 +807,7 @@ export default function PassengerDashboard({
               />
             </div>
 
-            {activePaymentQr && (
-              <div className="rounded-xl border border-white/10 bg-[#0B1120] p-3 space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <QrCode className="h-4 w-4 text-orange-400 shrink-0" />
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-white truncate">
-                        {activePaymentQr.label}
-                      </p>
-                      <p className="text-[11px] text-slate-400">
-                        QR Pembayaran Resmi M3CAR BUS
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowPaymentQr((v) => !v)}
-                    className="rounded-lg bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-slate-700 whitespace-nowrap"
-                  >
-                    {showPaymentQr ? 'Tutup QR' : 'Lihat QR Bayar'}
-                  </button>
-                </div>
-                {showPaymentQr && paymentQrDataUrl && (
-                  <div className="flex flex-col items-center rounded-xl bg-white p-3">
-                    <img
-                      src={paymentQrDataUrl}
-                      alt={activePaymentQr.label}
-                      className="h-36 w-36 object-contain"
-                      referrerPolicy="no-referrer"
-                    />
-                    <p className="mt-1.5 text-[10px] font-medium text-slate-600 text-center">
-                      Scan QR resmi M3CAR BUS saat checkout · Kode booking & QR unik terbit otomatis setelah pembayaran terverifikasi PAID
-                    </p>
-                  </div>
-                )}
-              </div>
-            )}
-
+            <p className="text-xs text-amber-300">Bayar di pintu bus. Booking hangus kalau belum datang dan belum bayar sampai {new Date(Date.parse(date+'T'+departureTime+':00+07:00')-15*60000).toLocaleTimeString('id-ID',{timeZone:'Asia/Jakarta',hour:'2-digit',minute:'2-digit'}).replace('.',':')} WIB. Maksimal 2 kursi aktif belum bayar per nomor WA.</p>
             <div className="rounded-xl border border-white/10 bg-[#0B1120] p-3.5">
               <div className="flex items-center justify-between text-xs text-slate-400">
                 <span>
@@ -892,9 +827,9 @@ export default function PassengerDashboard({
                 className="mt-3 flex min-h-[48px] w-full items-center justify-center rounded-xl bg-orange-500 px-4 text-sm font-bold text-slate-950 hover:bg-orange-400 active:scale-[0.99] transition-all disabled:opacity-60"
               >
                 {submitting
-                  ? 'Membuat Pesanan Pembayaran...'
+                  ? 'Membuat booking...'
                   : selectedSeats.length > 0
-                    ? `Lanjut ke Pembayaran · ${formatRupiah(totalPrice)}`
+                    ? `BOOKING SEKARANG · ${formatRupiah(totalPrice)}`
                     : 'Pilih Kursi untuk Memesan'}
               </button>
             </div>
