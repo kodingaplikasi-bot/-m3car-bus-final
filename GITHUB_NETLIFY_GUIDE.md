@@ -1,90 +1,83 @@
-# Panduan Pembaruan M3CAR BUS ke GitHub & Netlify (Tanpa Membuat Site Baru)
+Panduan Deployment Produksi M3CAR BUS — Cloudflare Pages & Firebase
 
-Dokumen ini menjelaskan cara memperbarui website **M3CAR BUS** yang sudah aktif di **Netlify** melalui **repository GitHub yang sudah terhubung**, tanpa membuat website baru, tanpa membuat Netlify Site baru, dan tanpa mengganti domain aktif.
-
----
-
-## 1. Pengaturan Netlify (Otomatis dari `netlify.toml`)
-
-Pastikan di **Netlify Dashboard → Site configuration → Build & deploy → Build settings** tetap menunjuk ke repository GitHub lama Anda dengan konfigurasi berikut:
-
-| Pengaturan | Nilai |
-|---|---|
-| **Repository GitHub** | Repository lama yang sudah terhubung ke Site Netlify aktif |
-| **Branch to deploy** | `main` (atau branch produksi lama Anda) |
-| **Build command** | `npm run build` |
-| **Publish directory** | `dist` |
-| **Functions directory** | `netlify/functions` |
-| **Node.js version** | `20` |
-
-> File `netlify.toml` sudah mengatur seluruh opsi di atas serta aturan redirect `/* -> /index.html (200)` agar memuat ulang halaman `/`, `/admin`, `/bos`, atau `/kondektur` tidak pernah menghasilkan error `404`.
+Dokumen ini menjelaskan langkah lengkap untuk mengunggah, menghubungkan database Firebase (Auth + Firestore), dan mengaktifkan sistem pembayaran Midtrans / QRIS pada Cloudflare Pages.
 
 ---
 
-## 2. Daftar Environment Variables di Netlify
+1. Persiapan Proyek & Struktur Cloudflare Pages
 
-Buka **Netlify Dashboard → Site configuration → Environment variables**, lalu tambahkan variabel berikut (**JANGAN** simpan nilainya di GitHub):
+Aplikasi ini sudah diadaptasi penuh agar berjalan 100% di Cloudflare Pages + Cloudflare Pages Functions tanpa server Node persisten dan tanpa file JSON lokal:
 
-### A. Firebase Client SDK (diperlukan saat `vite build` & login Google)
-Ambil dari **Firebase Console → Project settings → Your apps (Web app)**:
-- `VITE_FIREBASE_API_KEY`
-- `VITE_FIREBASE_AUTH_DOMAIN`
-- `VITE_FIREBASE_PROJECT_ID`
-- `VITE_FIREBASE_STORAGE_BUCKET`
-- `VITE_FIREBASE_MESSAGING_SENDER_ID`
-- `VITE_FIREBASE_APP_ID`
-- `VITE_FIREBASE_DATABASE_ID` *(isi: `ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed`)*
-
-### B. Firebase Service Account (diperlukan Netlify Functions `/api/*` untuk Firestore REST API)
-Ambil dari **Firebase Console → Project settings → Service accounts → Generate new private key**:
-- `FIREBASE_PROJECT_ID` *(sama dengan `VITE_FIREBASE_PROJECT_ID`)*
-- `FIREBASE_DATABASE_ID` *(isi: `ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed`)*
-- `FIREBASE_CLIENT_EMAIL` *(email `firebase-adminsdk-...`)*
-- `FIREBASE_PRIVATE_KEY` *(salin seluruh blok `-----BEGIN PRIVATE KEY----- ... -----END PRIVATE KEY-----`)*
-
-### C. Pembayaran Midtrans & Keamanan Webhook
-- `MIDTRANS_SERVER_KEY` *(Sandbox: `SB-Mid-server-...` / Produksi: `Mid-server-...`)*
-- `MIDTRANS_CLIENT_KEY` *(Opsional untuk Snap popup)*
-- `MIDTRANS_IS_PRODUCTION` *(`false` untuk Sandbox, `true` untuk Produksi)*
-- `PAYMENT_WEBHOOK_SECRET` *(Secret random kuat untuk verifikasi HMAC-SHA256 webhook custom)*
-- `APP_URL` *(URL domain Netlify lama Anda yang aktif)*
+- Frontend SPA (React + Vite + Three.js 3D): hasil build berada di folder "./dist".
+- Backend API ("/api/*"): ditangani oleh Cloudflare Pages Function di "functions/api/[[route]].ts" yang memanggil Web-standard handler ("src/backend/apiHandler.ts") dengan Web Crypto ("crypto.subtle") + Firestore REST API ("src/backend/store.ts").
+- Routing & Security Headers: diatur oleh "public/_routes.json" ("/api/*" -> Pages Functions) dan "public/_headers".
+- Real-Time Sync: menggunakan dokumen Firestore "public_sync/state" ("onSnapshot") sehingga portal Penumpang, Kondektur, Bos, dan Admin tetap tersinkronisasi di Cloudflare Pages tanpa SSE persisten.
 
 ---
 
-## 3. Izinkan Domain Netlify di Firebase Authentication
+2. Menghubungkan Firebase (Auth & Firestore)
 
-Agar Login Google pada portal **Admin**, **Bos**, dan **Kondektur** berfungsi di domain Netlify aktif:
-1. Buka **Firebase Console → Authentication → Settings → Authorized domains**.
-2. Pastikan domain Netlify Anda (contoh `nama-site-anda.netlify.app` dan custom domain seperti `bus.m3car.id`, `bos.m3car.id`, `admin.m3car.id`) sudah terdaftar.
-3. Jalankan deploy Firestore Rules terbaru jika ada perubahan pada `firestore.rules`:
-   ```bash
-   firebase deploy --only firestore:rules
-   ```
-
----
-
-## 4. Cara Mengunggah Pembaruan ke Repository GitHub Lama
-
-1. Pastikan `.gitignore` aktif (sudah otomatis mengecualikan `.env`, `firebase-applet-config.json`, `node_modules/`, `dist/`, `*.zip`).
-2. Ekstrak isi file ZIP cadangan ke folder lokal clone repository GitHub lama Anda (timpa file sumber tanpa menghapus folder `.git`).
-3. Periksa bahwa tidak ada file rahasia yang ikut terbaca Git:
-   ```bash
-   git status
-   ```
-   Pastikan `.env` dan `firebase-applet-config.json` **TIDAK** muncul pada daftar untracked/staged.
-4. Commit dan push ke branch produksi repository lama:
-   ```bash
-   git add .
-   git commit -m "Update M3CAR BUS siap Netlify Functions & perbaikan kabin 3D"
-   git push origin main
-   ```
-5. Buka **Netlify Dashboard → Deploys**: Netlify otomatis membangun dan menerbitkan pembaruan pada **Site dan domain lama Anda** tanpa membuat site baru.
+1. Buka Firebase Console untuk proyek "gifted-brand-zv9wh".
+2. Aktifkan Google Sign-In:
+   - Masuk ke Authentication → Sign-in method → pastikan Google aktif.
+   - Masuk ke Authentication → Settings → Authorized domains dan tambahkan domain Cloudflare Pages Anda:
+     - "<nama-proyek>.pages.dev"
+     - "bus.m3car.id"
+     - "bos.m3car.id"
+     - "admin.m3car.id"
+3. Deploy Firestore Security Rules:
+   - Deploy isi file "firestore.rules" ke database Firestore "ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed" (melalui Firebase CLI "firebase deploy --only firestore:rules" atau copy-paste di tab Firestore Database → Rules).
+4. Buat Service Account Key (untuk Cloudflare Pages Functions):
+   - Buka Project Settings → Service accounts → Generate new private key (unduh JSON).
+   - Catat nilai "project_id", "client_email", dan "private_key" (jangan unggah file JSON ini ke Git/ZIP publik!).
 
 ---
 
-## 5. Verifikasi Setelah Deploy Netlify Selesai
+3. Deploy ke Cloudflare Pages
 
-1. Buka `https://<domain-netlify-lama-anda>/api/health` — pastikan JSON mengembalikan `"ok": true`, `"runtime": "netlify-functions"`, dan `"storageMode": "firestore"`.
-2. Buka `/` dan pastikan kabin bus 3D (20 kursi + posisi sopir menghadap ke depan) tampil normal.
-3. Muat ulang (F5 / Refresh) di `/admin`, `/bos`, dan `/kondektur` — pastikan tidak ada error 404.
-4. Uji Login Google di `/admin` (`kodingapliksi@gmail.com`), `/bos`, dan `/kondektur`.
+Opsi A: Upload Langsung via Dashboard Cloudflare Pages
+
+1. Buka Cloudflare Dashboard → Workers & Pages → Create application → Pages → Direct Upload (atau hubungkan repositori GitHub).
+2. Jika menggunakan Git Integration:
+   - Build command: "npm run build"
+   - Build output directory: "dist"
+   - Node version (Environment variable "NODE_VERSION"): "22"
+3. Jika menggunakan Wrangler CLI:
+   npm install
+npm run build
+npx wrangler pages deploy dist
+
+---
+
+4. Konfigurasi Environment Variables & Encrypted Secrets di Cloudflare
+
+Masuk ke Cloudflare Pages Project → Settings → Environment variables (Production & Preview), lalu tambahkan variabel berikut sebagai Encrypted Secrets:
+
+Nama Variabel| Wajib| Keterangan
+"FIREBASE_PROJECT_ID"| Ya| "gifted-brand-zv9wh"
+"FIREBASE_DATABASE_ID"| Ya| "ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed"
+"FIREBASE_CLIENT_EMAIL"| Ya| "client_email" dari Firebase Service Account JSON
+"FIREBASE_PRIVATE_KEY"| Ya| "private_key" dari Firebase Service Account JSON (simpan dengan "\\n" atau multi-line PEM asli)
+"MIDTRANS_SERVER_KEY"| Opsional*| Server Key Midtrans ("SB-Mid-server-..." Sandbox atau "Mid-server-..." Production)
+"MIDTRANS_CLIENT_KEY"| Opsional| Client Key Midtrans untuk popup Snap
+"MIDTRANS_IS_PRODUCTION"| Opsional| ""false"" untuk Sandbox, ""true"" untuk Production
+"PAYMENT_WEBHOOK_SECRET"| Opsional| Secret HMAC-SHA256 jika menggunakan webhook pembayaran kustom
+
+«Catatan: Jika "MIDTRANS_SERVER_KEY" belum diisi, tombol Midtrans di frontend otomatis memberi info bahwa pembayaran dilakukan melalui QRIS resmi + unggah bukti transfer untuk diverifikasi Admin. Setelah menambah Secrets di Cloudflare, lakukan Retry deployment agar Pages Function membaca variabel terbaru.»
+
+---
+
+5. Pengaturan Webhook Midtrans (Agar Status Lunas Otomatis)
+
+1. Masuk ke Midtrans Dashboard → Settings → Configuration.
+2. Set Payment Notification URL ke:
+   https://<domain-anda>/api/payments/webhook
+3. Endpoint ini memverifikasi "signature_key" SHA-512 Midtrans, mencegah manipulasi nominal, menerbitkan kode booking unik "M3C-..." & QR tiket, serta mengkreditkan pendapatan bersih tiket dan top-up saldo armada secara atomik ke Firestore.
+
+---
+
+6. Verifikasi Pasca-Deploy
+
+1. Buka "https://<domain-anda>/api/health": pastikan respons JSON mengembalikan ""ok": true" dan ""storageMode": "firestore"".
+2. Buka "/admin" dan login dengan email Administrator Pusat ("kodingaplikasi@gmail.com") untuk memeriksa status gateway, QRIS aktif, serta data armada.
+3. Buka "/bos" dengan email pemilik bus terdaftar untuk menguji pengajuan top-up, bukti transfer, pemotongan saldo, dan manajemen sopir/jadwal.
