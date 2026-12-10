@@ -37,6 +37,7 @@ export default function AdminAccessPanel({ token, primary, onLogout }: { token: 
       <div className="space-y-4 pt-4">
         {primary && <div className="space-y-2">
           <h2 className="font-semibold">Daftarkan Admin Kedua</h2>
+          <p className="text-xs text-slate-300">Untuk menerima pembayaran, gunakan email Admin Kedua yang sama pada profil pemilik (Bos) armada. Rekening dan QRIS hanya diisi oleh Admin Kedua sendiri.</p>
           <form className="flex flex-wrap gap-2" onSubmit={e => { e.preventDefault(); void save('secondary', { email: adminEmail, active: true, allBusIncome }); }}>
             <input className={inputClass} type="email" required placeholder="Email Google Admin Kedua" value={adminEmail} onChange={e => setAdminEmail(e.target.value)} />
             <label className="text-sm flex gap-2 items-center"><input type="checkbox" checked={allBusIncome} onChange={e=>setAllBusIncome(e.target.checked)} /> Izinkan melihat seluruh pemasukan BUS</label>
