@@ -1098,6 +1098,7 @@ export async function handleApiRequest(
         emailVerified: caller.emailVerified,
         roles: {
           isAdmin: caller.isAdmin,
+          isSecondaryAdmin: !caller.isAdmin && caller.emailVerified && (await store.getSecondaryAdmin(caller.emailLower))?.active === true,
           isBoss: Boolean(boss) || caller.isAdmin,
           isConductor: assignedBuses.length > 0 || caller.isAdmin,
         },
@@ -2977,6 +2978,41 @@ export async function handleApiRequest(
 
       if (!result.ok) return jsonResponse({ error: result.error }, result.status);
       return jsonResponse(result.data);
+    }
+
+    // Delegated BUS administration: primary manages administrators; both may assign conductors.
+    // Never promote a delegated administrator to the existing financial/full-admin role.
+    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor') {
+      const caller = await resolveCaller(request, env, options);
+      if (!caller?.emailVerified) return jsonResponse({ error: 'Login Google terverifikasi wajib.' }, 401);
+      const primary = caller.isAdmin && caller.emailLower === CENTRAL_ADMIN_EMAIL.toLowerCase();
+      const secondary = !primary && (await store.getSecondaryAdmin(caller.emailLower))?.active === true;
+      if (!primary && !secondary) return jsonResponse({ error: 'Akses admin BUS ditolak.' }, 403);
+      const validEmail = (email: string) => email.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+      if (method === 'GET' && path === '/api/admin/access') {
+        const data = await store.readState();
+        return jsonResponse({ primary, admins: primary ? await store.listSecondaryAdmins() : [],
+          buses: data.buses.map(b => ({ id: b.id, name: b.name, codeNumber: b.codeNumber, conductorEmail: b.conductorEmail || '' })) });
+      }
+      if (method === 'PUT' && path === '/api/admin/access/secondary') {
+        if (!primary) return jsonResponse({ error: 'Hanya Admin Utama boleh mengelola Admin Kedua.' }, 403);
+        const body = await parseJsonBody(request);
+        const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        if (!validEmail(email) || email === CENTRAL_ADMIN_EMAIL.toLowerCase() || typeof body.active !== 'boolean')
+          return jsonResponse({ error: 'Email Admin Kedua atau status tidak valid.' }, 400);
+        await store.setSecondaryAdmin({ email, active: body.active, updatedBy: caller.email, updatedAt: new Date().toISOString() });
+        return jsonResponse({ ok: true });
+      }
+      if (method === 'PUT' && path === '/api/admin/access/conductor') {
+        const body = await parseJsonBody(request);
+        const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const busId = typeof body.busId === 'string' ? body.busId : '';
+        if (!validEmail(email) || !/^[a-zA-Z0-9_-]{1,120}$/.test(busId))
+          return jsonResponse({ error: 'Pilih bus dan masukkan email Google yang sah.' }, 400);
+        if (!await store.assignConductor(busId, email, caller.email)) return jsonResponse({ error: 'Bus tidak ditemukan.' }, 404);
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
     }
 
     // 7. ADMIN.M3CAR.ID Endpoints
