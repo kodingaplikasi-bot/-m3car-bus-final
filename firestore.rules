@@ -326,38 +326,14 @@ service cloud.firestore {
         resource.data.ownerBossEmail == request.auth.token.email ||
         resource.data.conductorEmail == request.auth.token.email
       );
-      allow create: if isValidId(busId) &&
-        isAdmin() &&
-        isValidBusUnit(incoming()) &&
-        incoming().id == busId &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(busId) &&
-        isAdmin() &&
-        isValidBusUnit(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'codeNumber', 'seatCount', 'seatLayout', 'schedules', 'ownerBossId', 'ownerBossEmail', 'conductorName', 'conductorEmail', 'conductorPhone', 'walletBalance', 'active', 'updatedAt']);
-      allow delete: if isValidId(busId) && isAdmin();
+      allow create, update, delete: if false;
     }
 
     // Boss Accounts (strictly owner Boss or Admin read; Admin-only updates so Boss CANNOT self-credit walletBalance!)
     match /bosses/{bossId} {
       allow get: if isValidId(bossId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
       allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
-      allow create: if isValidId(bossId) &&
-        isAdmin() &&
-        isValidBossAccount(incoming()) &&
-        incoming().id == bossId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(bossId) &&
-        isAdmin() &&
-        isValidBossAccount(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'ownerEmail', 'contact', 'companyLabel', 'walletBalance', 'active', 'permissions', 'updatedAt']);
-      allow delete: if isValidId(bossId) && isAdmin();
+      allow create, update, delete: if false;
     }
 
     // Drivers (strictly owned by Boss matching verified email + parent bus exists, or Admin)
@@ -392,31 +368,14 @@ service cloud.firestore {
     match /boss_topups/{topupId} {
       allow get: if isValidId(topupId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
       allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
-      allow create: if isValidId(topupId) &&
-        isAdmin() &&
-        isValidBossTopup(incoming()) &&
-        incoming().id == topupId &&
-        incoming().status == 'pending' &&
-        (!('walletCredited' in incoming()) || incoming().walletCredited == false) &&
-        incoming().createdAt == request.time &&
-        exists(/databases/$(database)/documents/bosses/$(incoming().bossId)) &&
-        (isAdmin() || (
-          incoming().ownerEmail == request.auth.token.email &&
-          get(/databases/$(database)/documents/bosses/$(incoming().bossId)).data.ownerEmail == request.auth.token.email
-        ));
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     // Immutable Wallet Transaction Ledger (credits, commissions, top-ups, operational deductions)
     match /wallet_transactions/{txId} {
       allow get: if isValidId(txId) && isVerifiedUser() && (isAdmin() || existing().ownerEmail == request.auth.token.email);
       allow list: if isVerifiedUser() && (isAdmin() || resource.data.ownerEmail == request.auth.token.email);
-      allow create: if isValidId(txId) &&
-        isAdmin() &&
-        isValidWalletTransaction(incoming()) &&
-        incoming().id == txId &&
-        incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     // Payment QR Configs (active/verified readable publicly for payment UI; history & writes strictly Admin)
@@ -453,23 +412,7 @@ service cloud.firestore {
         resource.data.ownerBossEmail == request.auth.token.email ||
         resource.data.conductorEmail == request.auth.token.email
       );
-      allow create: if isValidId(bookingId) &&
-        isAdmin() &&
-        isValidBooking(incoming()) &&
-        incoming().id == bookingId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isValidId(bookingId) &&
-        isAdmin() &&
-        isValidBooking(incoming()) &&
-        incoming().id == existing().id &&
-        incoming().txId == existing().txId &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['bookingCode', 'qrToken', 'passengerName', 'whatsapp', 'boardingStop', 'alightingStop', 'seatNumbers', 'totalPrice', 'commissionAmount', 'netBusRevenue', 'status', 'paymentStatus', 'paymentProofHash', 'paymentVerifiedAt', 'paymentVerifiedBy', 'walletCredited', 'archived', 'recoveryHistory', 'checkedInAt', 'ownerBossEmail', 'conductorEmail', 'updatedAt'])) ||
-          (existing().conductorEmail == request.auth.token.email && existing().paymentStatus in ['paid', 'recovered'] && existing().status == 'booked' && incoming().status == 'checked_in' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'checkedInAt', 'updatedAt']))
-        );
-      allow delete: if false;
+      allow create, update, delete: if false;
     }
 
     // System Settings
@@ -497,19 +440,13 @@ service cloud.firestore {
     // Backup Snapshots & Payloads (Admin only, immutable)
     match /backups/{backupId} {
       allow get, list: if isAdmin();
-      allow create: if isValidId(backupId) &&
-        isAdmin() &&
-        isValidBackupSnapshot(incoming()) &&
-        incoming().id == backupId &&
-        incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
 
     match /backup_payloads/{backupId} {
       allow get: if isValidId(backupId) && isAdmin();
       allow list: if false;
-      allow create: if isValidId(backupId) && isAdmin();
-      allow update, delete: if false;
+      allow create, update, delete: if false;
     }
   }
 }
