@@ -362,11 +362,13 @@ export default function App() {
     };
 
     window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
 
     return () => {
       unsubscribeSync();
       clearInterval(intervalId);
       window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
     };
   }, [
     portalMode,
