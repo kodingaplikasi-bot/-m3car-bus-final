@@ -3519,7 +3519,13 @@ export async function handleApiRequest(
         if (body.seatLayout === '2-2' || body.seatLayout === '2-1' || body.seatLayout === '1-2') {
           bus.seatLayout = body.seatLayout;
         }
-        if (body.schedules !== undefined) bus.schedules = sanitizeSchedules(body.schedules, bus.schedules);
+        if (body.schedules !== undefined) {
+          const nextSchedules=sanitizeSchedules(body.schedules,bus.schedules);
+          if(JSON.stringify(nextSchedules)!==JSON.stringify(bus.schedules)){
+            bus.schedules=nextSchedules;
+            for(const route of data.routes.filter(r=>r.busId===bus.id))route.schedules=nextSchedules.map(s=>({...s}));
+          }
+        }
         if (body.ownerBossId !== undefined) {
           const boss =
             typeof body.ownerBossId === 'string'
