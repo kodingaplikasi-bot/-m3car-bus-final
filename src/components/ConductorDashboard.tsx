@@ -652,7 +652,7 @@ export default function ConductorDashboard({
                       {inspectedDetail.booking.bookingCode || inspectedDetail.booking.id}
                     </p>
                     <p className="text-[10px] text-emerald-400 font-semibold">
-                      PAID · Terverifikasi Server
+                      SUDAH BAYAR · Terverifikasi Server
                     </p>
                   </div>
                   <div>
@@ -799,7 +799,7 @@ export default function ConductorDashboard({
                         </p>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                           <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
-                            PAID
+                            SUDAH BAYAR
                           </span>
                           <span
                             className={`text-[11px] font-semibold ${
