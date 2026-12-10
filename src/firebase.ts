@@ -1,3 +1,4 @@
+
 import { initializeApp, getApp, getApps, type FirebaseApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
@@ -67,10 +68,13 @@ const app: FirebaseApp | null = isFirebaseClientConfigured
     ? getApp()
     : initializeApp(firebaseConfig)
   : null;
+
 export const db: Firestore | null = app
   ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
   : null;
+
 export const auth: Auth | null = app ? getAuth(app) : null;
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
@@ -122,12 +126,14 @@ export function handleFirestoreError(
     operationType,
     path,
   };
+
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   throw new Error(JSON.stringify(errInfo));
 }
 
 export async function testConnection(): Promise<void> {
   if (!db) return;
+
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -144,6 +150,7 @@ export function subscribeAuth(cb: (user: User | null) => void): () => void {
     cb(null);
     return () => undefined;
   }
+
   return onAuthStateChanged(auth, cb);
 }
 
@@ -155,19 +162,24 @@ export function subscribePublicSync(onUpdate: (eventType?: string) => void): () 
   if (!db) {
     return () => undefined;
   }
+
   let firstSnapshot = true;
   let lastVersion: number | null = null;
+
   return onSnapshot(
     doc(db, 'public_sync', 'state'),
     (snap) => {
       if (!snap.exists()) return;
+
       const data = snap.data() as { version?: number; eventType?: string } | undefined;
       const version = typeof data?.version === 'number' ? data.version : null;
+
       if (firstSnapshot) {
         firstSnapshot = false;
         lastVersion = version;
         return;
       }
+
       if (version !== null && version !== lastVersion) {
         lastVersion = version;
         onUpdate(typeof data?.eventType === 'string' ? data.eventType : undefined);
@@ -185,26 +197,32 @@ export async function signInWithGoogle(): Promise<User> {
       'Konfigurasi Firebase Client (VITE_FIREBASE_API_KEY, VITE_FIREBASE_PROJECT_ID, VITE_FIREBASE_APP_ID) belum diatur di Netlify Environment Variables.',
     );
   }
+
   const result = await signInWithPopup(auth, googleProvider);
   const user = result.user;
+
   if (user.uid && user.email && user.emailVerified) {
     try {
       const userRef = doc(db, 'users', user.uid);
       const snap = await getDoc(userRef);
+
       const payload: Record<string, unknown> = {
         uid: user.uid,
         displayName: (user.displayName || user.email.split('@')[0] || 'Pengguna').slice(0, 80),
         email: user.email,
         updatedAt: serverTimestamp(),
       };
+
       if (!snap.exists()) {
         payload.createdAt = serverTimestamp();
       }
+
       await setDoc(userRef, payload, { merge: true });
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
     }
   }
+
   return user;
 }
 
@@ -217,8 +235,26 @@ function safeDocId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'doc_item';
 }
 
-export async function syncAdminOverviewToFirestore(overview: AdminOverviewResponse): Promise<void> {
+/**
+ * Normalisasi email untuk digunakan sebagai document ID dalam boss_access.
+ * Semua email Bos disimpan dalam huruf kecil supaya ID konsisten.
+ */
+function normalizeBossEmail(email: string | null | undefined): string {
+  return (email || '').trim().toLowerCase();
+}
+
+/**
+ * Semakan format email asas sebelum email didaftarkan sebagai akses Bos.
+ */
+function isValidBossEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+export async function syncAdminOverviewToFirestore(
+  overview: AdminOverviewResponse,
+): Promise<void> {
   if (!auth || !db) return;
+
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return;
 
@@ -227,7 +263,7 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
     const qrList = (overview.paymentQrHistory || []).slice(0, 15);
     const bookingList = overview.recentBookings.slice(0, 40);
 
-    // Check existing docs so updates do not overwrite immutable createdAt timestamps
+    // Check existing docs so updates do not overwrite immutable createdAt timestamps.
     const [bossSnaps, qrSnaps, bookingSnaps] = await Promise.all([
       Promise.all(bossesList.map((b) => getDoc(doc(db, 'bosses', safeDocId(b.id))))),
       Promise.all(qrList.map((q) => getDoc(doc(db, 'payment_qr', safeDocId(q.id))))),
@@ -237,8 +273,10 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
     const batch = writeBatch(db);
     let ops = 0;
 
+    // BUS
     for (const bus of overview.buses.slice(0, 25)) {
       const busId = safeDocId(bus.id);
+
       batch.set(
         doc(db, 'buses', busId),
         {
@@ -249,7 +287,7 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
           seatLayout: bus.seatLayout,
           schedules: bus.schedules.slice(0, 24),
           ownerBossId: bus.ownerBossId ? safeDocId(bus.ownerBossId) : null,
-          ownerBossEmail: bus.ownerBossEmail || '',
+          ownerBossEmail: normalizeBossEmail(bus.ownerBossEmail),
           conductorName: (bus.conductorName || 'Kondektur').slice(0, 80),
           conductorEmail: bus.conductorEmail || '',
           conductorPhone: (bus.conductorPhone || '').slice(0, 30),
@@ -259,16 +297,25 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
         },
         { merge: true },
       );
+
       ops++;
     }
 
+    // BOS + BOSS ACCESS
     bossesList.forEach((boss, idx) => {
       const bossId = safeDocId(boss.id);
-      const exists = bossSnaps[idx]?.exists();
+      const existingBoss = bossSnaps[idx];
+      const exists = existingBoss?.exists() ?? false;
+
+      const newOwnerEmail = normalizeBossEmail(boss.ownerEmail);
+      const oldOwnerEmail = normalizeBossEmail(
+        existingBoss?.data()?.ownerEmail as string | undefined,
+      );
+
       const payload: Record<string, unknown> = {
         id: bossId,
         name: boss.name.slice(0, 80),
-        ownerEmail: boss.ownerEmail || `${bossId}@m3car.id`,
+        ownerEmail: newOwnerEmail || `${bossId}@m3car.id`,
         contact: (boss.contact || '').slice(0, 60),
         companyLabel: (boss.companyLabel || 'Mitra Armada M3CAR').slice(0, 80),
         walletBalance: Math.max(0, boss.walletBalance ?? 0),
@@ -276,16 +323,58 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
         permissions: boss.permissions,
         updatedAt: serverTimestamp(),
       };
+
       if (!exists) {
         payload.createdAt = serverTimestamp();
       }
+
+      // Simpan data utama Bos.
       batch.set(doc(db, 'bosses', bossId), payload, { merge: true });
       ops++;
+
+      // Jika email Bos berubah, nyahaktifkan akses email lama.
+      if (
+        oldOwnerEmail &&
+        oldOwnerEmail !== newOwnerEmail &&
+        isValidBossEmail(oldOwnerEmail)
+      ) {
+        batch.set(
+          doc(db, 'boss_access', oldOwnerEmail),
+          {
+            bossId,
+            ownerEmail: oldOwnerEmail,
+            active: false,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        ops++;
+      }
+
+      // Daftarkan akses Bos menggunakan email sebenar yang diberikan Admin.
+      // Email kosong/tidak sah tidak diberikan akses login Bos.
+      if (newOwnerEmail && isValidBossEmail(newOwnerEmail)) {
+        batch.set(
+          doc(db, 'boss_access', newOwnerEmail),
+          {
+            bossId,
+            ownerEmail: newOwnerEmail,
+            active: boss.active === true,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+
+        ops++;
+      }
     });
 
+    // ROUTES
     for (const route of overview.routes.slice(0, 25)) {
       const routeId = safeDocId(route.id);
       const busId = safeDocId(route.busId);
+
       batch.set(
         doc(db, 'routes', routeId),
         {
@@ -307,12 +396,15 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
         },
         { merge: true },
       );
+
       ops++;
     }
 
+    // PAYMENT QR
     qrList.forEach((qr, idx) => {
       const qrId = safeDocId(qr.id);
       const exists = qrSnaps[idx]?.exists();
+
       const payload: Record<string, unknown> = {
         id: qrId,
         label: qr.label.slice(0, 80),
@@ -322,14 +414,17 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
         verified: qr.verified,
         updatedAt: serverTimestamp(),
       };
+
       if (!exists) {
         payload.createdBy = user.email || ADMIN_EMAIL;
         payload.createdAt = serverTimestamp();
       }
+
       batch.set(doc(db, 'payment_qr', qrId), payload, { merge: true });
       ops++;
     });
 
+    // SYSTEM SETTINGS
     batch.set(
       doc(db, 'system_settings', 'global'),
       {
@@ -348,14 +443,17 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
       },
       { merge: true },
     );
+
     ops++;
 
+    // BOOKINGS
     bookingList.forEach((b, idx) => {
       const bid = safeDocId(b.id);
       const exists = bookingSnaps[idx]?.exists();
       const isPaid = b.paymentStatus === 'paid' || b.paymentStatus === 'recovered';
       const safeCode = isPaid && b.bookingCode ? safeDocId(b.bookingCode) : null;
       const safeQr = isPaid && b.qrToken ? b.qrToken.slice(0, 1200) : null;
+
       const payload: Record<string, unknown> = {
         id: bid,
         txId: safeDocId(b.txId || `TRX-${bid}`),
@@ -372,7 +470,7 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
         busId: safeDocId(b.busId || 'bus-m3car-01'),
         busName: (b.busName || 'M3CAR Executive').slice(0, 80),
         busCodeNumber: (b.busCodeNumber || 'M3C-01').slice(0, 60),
-        ownerBossEmail: b.ownerBossEmail || '',
+        ownerBossEmail: normalizeBossEmail(b.ownerBossEmail),
         conductorEmail: b.conductorEmail || '',
         date: b.date,
         departureTime: b.departureTime,
@@ -395,9 +493,11 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
         source: b.source,
         updatedAt: serverTimestamp(),
       };
+
       if (!exists) {
         payload.createdAt = serverTimestamp();
       }
+
       batch.set(doc(db, 'bookings', bid), payload, { merge: true });
       ops++;
     });
@@ -410,10 +510,14 @@ export async function syncAdminOverviewToFirestore(overview: AdminOverviewRespon
   }
 }
 
-export async function fetchBookingsFromFirestoreForRecovery(): Promise<Array<Partial<BookingRecord>>> {
+export async function fetchBookingsFromFirestoreForRecovery(): Promise<
+  Array<Partial<BookingRecord>>
+> {
   if (!auth || !db) return [];
+
   const user = auth.currentUser;
   if (!user || !user.emailVerified) return [];
+
   try {
     const snap = await getDocs(query(collection(db, 'bookings'), limit(100)));
     return snap.docs.map((d) => d.data() as Partial<BookingRecord>);
