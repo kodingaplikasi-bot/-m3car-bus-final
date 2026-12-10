@@ -46,6 +46,9 @@ export function planRegionPurge(data:StoreData,email:string,slot:number):PurgePl
   data.auditLogs=data.auditLogs.filter(l=>!logs.includes(l));
   for(const b of ownBuses)b.walletBalance=0;
   for(const b of ownBosses)b.walletBalance=0;
+  // A mixed/corrupt cross-region reference must not be silently kept or removed.
+  const remaining=JSON.stringify({bookings:data.bookings,ledger:data.walletTransactions,topups:data.bossTopups,audit:data.auditLogs}).toUpperCase();
+  if([...ids].some(id=>id.length>=6&&remaining.includes(id)))throw Error('Referensi transaksi masih terdapat dalam data lain; tidak ada penghapusan dilakukan.');
   return {deletes,identifiers:ids,bookings:target.length,ledger:targetLedger.length,topups:topups.length,audit:logs.length,buses:[...busIds],bosses:[...bossIds]};
 }
 export function scrubRegionBackup(raw:string,email:string,slot:number) {
