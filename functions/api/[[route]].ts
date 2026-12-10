@@ -14,6 +14,12 @@ interface CloudflareEventContext {
   next: () => Promise<Response>;
 }
 
+const BUS_PROJECT_ID = 'gifted-brand-zv9wh';
+const BUS_DATABASE_ID = 'ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed';
+function busDatabaseMatches(env: AppEnv): boolean {
+  return getFirebaseProjectId(env) === BUS_PROJECT_ID && getFirebaseDatabaseId(env) === BUS_DATABASE_ID;
+}
+
 let cachedStoreKey = '';
 let cachedStore: FirestoreRestStore | null = null;
 
@@ -21,7 +27,7 @@ function getProductionStore(env: AppEnv): FirestoreRestStore | null {
   const projectId = getFirebaseProjectId(env);
   const email = (env.FIREBASE_CLIENT_EMAIL || '').trim();
   const privateKey = (env.FIREBASE_PRIVATE_KEY || '').trim();
-  if (!projectId || !email || !privateKey) {
+  if (!busDatabaseMatches(env) || !email || !privateKey) {
     return null;
   }
   const key = `${email}|${projectId}|${getFirebaseDatabaseId(env)}`;
@@ -49,25 +55,15 @@ export async function onRequest(context: CloudflareEventContext): Promise<Respon
 
   const url = new URL(request.url);
   if (url.pathname.replace(/\/+$/, '') === '/api/health') {
-    const hasFirebaseSecrets = Boolean(
-      getFirebaseProjectId(env) && (env.FIREBASE_CLIENT_EMAIL || '').trim() && (env.FIREBASE_PRIVATE_KEY || '').trim(),
-    );
-    return new Response(
-      JSON.stringify({
-        ok: hasFirebaseSecrets,
-        service: 'M3CAR ECOSYSTEM',
-        runtime: 'cloudflare-pages-functions',
-        storageMode: hasFirebaseSecrets ? 'firestore' : 'unconfigured',
-        midtransConfigured: Boolean((env.MIDTRANS_SERVER_KEY || '').trim()),
-      }),
-      {
-        status: hasFirebaseSecrets ? 200 : 503,
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Cache-Control': 'no-store',
-        },
-      },
-    );
+    const store = getProductionStore(env);
+    let connected = false;
+    if (store) { try { connected = await store.checkConnection(); } catch { connected = false; } }
+    return new Response(JSON.stringify({
+      ok: connected, service: 'M3CAR BUS', runtime: 'cloudflare-workers',
+      storageMode: connected ? 'firestore' : store ? 'unreachable' : 'unconfigured',
+      databaseIsolated: busDatabaseMatches(env),
+      midtransConfigured: Boolean((env.MIDTRANS_SERVER_KEY || '').trim()),
+    }), { status: connected ? 200 : 503, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } });
   }
 
   const store = getProductionStore(env);
@@ -75,7 +71,7 @@ export async function onRequest(context: CloudflareEventContext): Promise<Respon
     return new Response(
       JSON.stringify({
         error:
-          'Konfigurasi Firebase Service Account belum lengkap di Cloudflare Pages Secrets (FIREBASE_CLIENT_EMAIL & FIREBASE_PRIVATE_KEY).',
+          'Konfigurasi database khusus M3CAR BUS belum lengkap atau tidak cocok. Akses database lain diblokir.',
       }),
       {
         status: 503,
