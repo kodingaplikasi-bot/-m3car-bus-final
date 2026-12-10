@@ -281,6 +281,8 @@ export interface BookingRecord {
   paymentQrId?: string;
   secondaryPayment?: SecondaryPaymentDestination;
   secondaryPaymentEmail?: string;
+  regionSlot?: number;
+  tokenConsumed?: boolean;
   paymentQrLabel?: string;
   status: 'booked' | 'checked_in';
   paymentStatus: PaymentStatus;
