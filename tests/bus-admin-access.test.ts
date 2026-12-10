@@ -169,3 +169,26 @@ assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,0);
 assert.deepEqual(await checkoutStore.getSecondaryPayment(secondary),{...destination,accountNumber:'2222222222'});
 assert.equal((await checkoutStore.listSecondaryAdmins()).length,2);
 console.log('PASS: permanent regional purge, backup removal, anti-recovery, token reset, other area unaffected');
+
+// Identity-only change preserves existing route pricing and rejects secondary mutation.
+const identityStore=new MemoryStore();
+const identityCall=(path:string,method:string,email?:string,body?:object)=>handleApiRequest(new Request('https://bus.test'+path,{method,headers:{...(email?{Authorization:'Bearer '+email}:{}),'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}),identityStore,{},options);
+const identityBefore=await identityStore.readState();
+const identityBus=identityBefore.buses[0];
+const identityPath='/api/admin/buses/'+identityBus.id;
+assert.equal((await identityCall(identityPath,'PUT',secondary,{poName:'Asli Prima',vehicleCode:'AP.128'})).status,403);
+assert.equal((await identityCall(identityPath,'PUT',CENTRAL_ADMIN_EMAIL,{poName:'Asli Prima',vehicleCode:'AP.128',name:'Bus Eksekutif'})).status,200);
+const identityAfter=await identityStore.readState();
+assert.equal(identityAfter.buses[0].vehicleCode,'AP.128');
+assert.equal(identityAfter.buses[0].poName,'Asli Prima');
+assert.equal(identityAfter.buses[0].name,'Bus Eksekutif');
+assert.deepEqual(identityAfter.routes,identityBefore.routes);
+assert.deepEqual(identityAfter.pricing,identityBefore.pricing);
+const pub=await (await identityCall('/api/config/public','GET')).json();
+assert.equal(pub.buses.find((b:any)=>b.id===identityBus.id)?.vehicleCode,'AP.128');
+assert.equal((await identityCall('/api/bos/fleet','POST',secondary,{})).status,404);
+const newSchedule=[{time:'08:45',label:'08:45 WIB',active:true}];
+assert.equal((await identityCall(identityPath,'PUT',CENTRAL_ADMIN_EMAIL,{schedules:newSchedule})).status,200);
+const scheduleState=await identityStore.readState();
+assert.ok(scheduleState.routes.filter(r=>r.busId===identityBus.id).every(r=>r.schedules.some(s=>s.time==='08:45')));
+console.log('PASS: simple PO identity, primary-only editing, departure schedule and unchanged pricing');
