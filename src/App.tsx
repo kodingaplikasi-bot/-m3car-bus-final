@@ -562,8 +562,8 @@ export default function App() {
           )
         ) : portalMode === 'bos' ? (
           <BosAuthGate>
-            {({ token, email, onLogout }) => (
-              <BosDashboard
+            {({ token, email, secondary, onLogout }) => (
+              secondary ? <SecondaryIncome token={token} onLogout={onLogout}/> : <BosDashboard
                 token={token}
                 email={email}
                 onLogout={onLogout}
