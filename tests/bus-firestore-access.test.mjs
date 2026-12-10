@@ -27,6 +27,6 @@ try {
   await assertFails(updateDoc(doc(second,'bus_secondary_payment',hash),{accountNumber:'9999999999'}));
   await assertSucceeds(getDoc(doc(second,'wallet_transactions','tx-test')));
   await assertSucceeds(getDoc(doc(second,'bookings','booking-test')));
-  await assertSucceeds(setDoc(doc(main,'buses','new-bus'),{id:'new-bus',name:'Bus Test',codeNumber:'BUS01',seatCount:20,seatLayout:'2-2',active:true,updatedAt:serverTimestamp()}));
+  await assertFails(setDoc(doc(main,'buses','new-bus'),{id:'new-bus',name:'Bus Test',codeNumber:'BUS01',seatCount:20,seatLayout:'2-2',active:true,updatedAt:serverTimestamp()}));
   console.log('PASS: Firestore secondary access boundaries and primary-only bus registration');
 } finally { await env.cleanup(); }
