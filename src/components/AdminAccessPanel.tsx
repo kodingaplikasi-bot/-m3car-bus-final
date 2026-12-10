@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 
-type AccessData = { primary: boolean; admins: { email: string; active: boolean }[]; buses: { id: string; name: string; codeNumber: string; conductorEmail: string }[] };
+type AccessData = { primary: boolean; admins: { email: string; active: boolean; allBusIncome?: boolean }[]; buses: { id: string; name: string; codeNumber: string; conductorEmail: string }[] };
 
 export default function AdminAccessPanel({ token, primary, onLogout }: { token: string; primary: boolean; onLogout: () => void }) {
   const [data, setData] = useState<AccessData | null>(null);
   const [adminEmail, setAdminEmail] = useState('');
+  const [allBusIncome, setAllBusIncome] = useState(false);
   const [busId, setBusId] = useState('');
   const [conductorEmail, setConductorEmail] = useState('');
   const [message, setMessage] = useState('');
@@ -36,11 +37,12 @@ export default function AdminAccessPanel({ token, primary, onLogout }: { token: 
       <div className="space-y-4 pt-4">
         {primary && <div className="space-y-2">
           <h2 className="font-semibold">Daftarkan Admin Kedua</h2>
-          <form className="flex flex-wrap gap-2" onSubmit={e => { e.preventDefault(); void save('secondary', { email: adminEmail, active: true }); }}>
+          <form className="flex flex-wrap gap-2" onSubmit={e => { e.preventDefault(); void save('secondary', { email: adminEmail, active: true, allBusIncome }); }}>
             <input className={inputClass} type="email" required placeholder="Email Google Admin Kedua" value={adminEmail} onChange={e => setAdminEmail(e.target.value)} />
+            <label className="text-sm flex gap-2 items-center"><input type="checkbox" checked={allBusIncome} onChange={e=>setAllBusIncome(e.target.checked)} /> Izinkan melihat seluruh pemasukan BUS</label>
             <button className={buttonClass} disabled={busy}>Daftarkan / Aktifkan</button>
           </form>
-          {data?.admins.map(a => <div key={a.email} className="flex flex-wrap justify-between gap-2 text-sm border-b border-slate-700 py-2"><span>{a.email} — {a.active ? 'Aktif' : 'Nonaktif'}</span><button className="underline" disabled={busy} onClick={() => void save('secondary', { email: a.email, active: !a.active })}>{a.active ? 'Nonaktifkan' : 'Aktifkan'}</button></div>)}
+          {data?.admins.map(a => <div key={a.email} className="flex flex-wrap justify-between gap-2 text-sm border-b border-slate-700 py-2"><span>{a.email} — {a.active ? 'Aktif' : 'Nonaktif'} · {a.allBusIncome ? 'Seluruh BUS' : 'Email pemilik'}</span><button className="underline" disabled={busy} onClick={()=>void save('secondary',{email:a.email,active:a.active,allBusIncome:!a.allBusIncome})}>Ubah cakupan</button><button className="underline" disabled={busy} onClick={() => void save('secondary', { email: a.email, active: !a.active })}>{a.active ? 'Nonaktifkan' : 'Aktifkan'}</button></div>)}
         </div>}
         <form className="space-y-2" onSubmit={e => { e.preventDefault(); void save('conductor', { busId, email: conductorEmail }); }}>
           <h2 className="font-semibold">Daftarkan Email Kondektur</h2>
