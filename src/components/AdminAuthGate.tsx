@@ -5,7 +5,7 @@ import { signInWithGoogle, signOutFirebase, subscribeAuth } from '../firebase.ts
 import type { AuthMeResponse } from '../types/bus.ts';
 
 interface AdminAuthGateProps {
-  children: (props: { token: string; adminEmail: string; onLogout: () => void }) => React.ReactNode;
+  children: (props: { token: string; adminEmail: string; primary: boolean; onLogout: () => void }) => React.ReactNode;
 }
 
 export default function AdminAuthGate({ children }: AdminAuthGateProps) {
@@ -87,8 +87,8 @@ export default function AdminAuthGate({ children }: AdminAuthGateProps) {
     );
   }
 
-  if (token && authMe?.authenticated && authMe.roles.isAdmin && authMe.email) {
-    return <>{children({ token, adminEmail: authMe.email, onLogout: handleLogout })}</>;
+  if (token && authMe?.authenticated && (authMe.roles.isAdmin || authMe.roles.isSecondaryAdmin) && authMe.email) {
+    return <>{children({ token, adminEmail: authMe.email, primary: authMe.roles.isAdmin, onLogout: handleLogout })}</>;
   }
 
   return (
@@ -104,7 +104,7 @@ export default function AdminAuthGate({ children }: AdminAuthGateProps) {
           </div>
         </div>
 
-        {token && authMe?.authenticated && !authMe.roles.isAdmin ? (
+        {token && authMe?.authenticated && !authMe.roles.isAdmin && !authMe.roles.isSecondaryAdmin ? (
           <div className="space-y-4">
             <div className="rounded-xl border border-red-500/40 bg-red-950/60 p-4 space-y-2">
               <div className="flex items-center gap-2 text-red-300 text-xs font-bold">
@@ -112,7 +112,7 @@ export default function AdminAuthGate({ children }: AdminAuthGateProps) {
                 <span>Akses Ditolak — Bukan Administrator Pusat</span>
               </div>
               <p className="text-xs leading-relaxed text-red-100/90">
-                Akun <span className="font-mono font-semibold">{authMe.email}</span> tidak memiliki wewenang Administrator Utama. Hanya akun resmi pusat (<span className="font-mono">{CENTRAL_ADMIN_EMAIL}</span>) yang dapat membuka {ADMIN_BRAND}.
+                Akun <span className="font-mono font-semibold">{authMe.email}</span> tidak memiliki wewenang Administrator Utama. Hubungi Admin Utama (<span className="font-mono">{CENTRAL_ADMIN_EMAIL}</span>) untuk mendaftarkan email Anda.
               </p>
             </div>
             <button
@@ -127,7 +127,7 @@ export default function AdminAuthGate({ children }: AdminAuthGateProps) {
         ) : (
           <div className="space-y-4">
             <p className="text-xs leading-relaxed text-slate-300">
-              Masuk dengan akun Google Administrator Pusat untuk mengendalikan seluruh rute, armada bus, tarif, QR pembayaran, pemeriksaan & pemulihan transaksi, laporan PDF, serta keamanan ekosistem M3CAR.
+              Masuk dengan akun Google Admin Utama atau Admin Kedua yang telah didaftarkan.
             </p>
             {error && (
               <p role="alert" className="rounded-xl border border-red-500/40 bg-red-950/60 px-3.5 py-2.5 text-xs text-red-200">

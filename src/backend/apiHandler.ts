@@ -33,6 +33,7 @@ import type {
   RouteDefinition,
   ScheduleSlot,
   SeatBlockRule,
+  SecondaryPaymentDestination,
   SeatLayoutType,
   SeatsSnapshotResponse,
   SegmentFareRule,
@@ -55,6 +56,8 @@ import {
   expirePendingBookings,
   normalizeBookingRecord,
   safeDocId,
+  availableTokens,
+  RegionQuotaError,
 } from './store.ts';
 import {
   type VerifiedFirebaseCaller,
@@ -418,6 +421,27 @@ function markOrderUnpaidInvalid(
   if (gatewayStatus) order.gatewayStatus = gatewayStatus;
 }
 
+// EMV QRIS static payload: validate TLV structure and CRC; merchant ownership still requires external verification.
+function validStaticQris(payload: string): boolean {
+  if (!payload.startsWith('000201') || !/6304[0-9A-Fa-f]{4}$/.test(payload)) return false;
+  const fields = new Map<string,string>();
+  let pos = 0;
+  while (pos < payload.length) {
+    const tag = payload.slice(pos,pos+2), len = payload.slice(pos+2,pos+4);
+    if (!/^\d{2}$/.test(tag) || !/^\d{2}$/.test(len) || fields.has(tag)) return false;
+    const n = Number(len);
+    if (pos+4+n > payload.length) return false;
+    fields.set(tag,payload.slice(pos+4,pos+4+n)); pos+=4+n;
+  }
+  if (fields.get('01') !== '11' || fields.get('53') !== '360' || fields.get('58') !== 'ID' || fields.has('54')) return false;
+  let crc = 0xffff;
+  for (const byte of new TextEncoder().encode(payload.slice(0,-4))) {
+    crc ^= byte << 8;
+    for (let j=0;j<8;j++) crc = ((crc & 0x8000) ? (crc << 1) ^ 0x1021 : crc << 1) & 0xffff;
+  }
+  return crc.toString(16).padStart(4,'0').toUpperCase() === payload.slice(-4).toUpperCase();
+}
+
 function getActivePaymentQr(store: StoreData): PaymentQrConfig | null {
   return store.paymentQrHistory.find((q) => q.active && q.verified) ?? null;
 }
@@ -467,7 +491,7 @@ function getBlockedSeatsMap(
 }
 
 function buildPublicConfig(store: StoreData, env: AppEnv): PublicSystemConfig {
-  const activeQr = getActivePaymentQr(store);
+  const activeQr = null as PaymentQrConfig | null; // Ticket payments are bound to the registered secondary admin at checkout.
   return {
     routes: store.routes.filter((r) => r.active),
     buses: store.buses
@@ -476,6 +500,7 @@ function buildPublicConfig(store: StoreData, env: AppEnv): PublicSystemConfig {
         id: b.id,
         name: b.name,
         codeNumber: b.codeNumber,
+        poName: b.poName, vehicleCode: b.vehicleCode,
         seatCount: b.seatCount,
         seatLayout: b.seatLayout,
         schedules: b.schedules,
@@ -979,6 +1004,7 @@ async function requireBoss(
       response: jsonResponse({ error: 'Silakan login menggunakan akun Google Bos Bus yang terdaftar.' }, 401),
     };
   }
+  if (!caller.isAdmin && await store.getSecondaryAdmin(caller.emailLower)) return { ok: false, response: jsonResponse({ error: 'Admin Kedua hanya boleh mengakses dashboard pemasukan.' }, 403) };
   const data = await store.readState();
   let matched = data.bosses.find(
     (b) => b.active && b.ownerEmail.toLowerCase() === caller.emailLower,
@@ -1019,6 +1045,7 @@ async function requireConductor(
       ),
     };
   }
+  if (!caller.isAdmin && await store.getSecondaryAdmin(caller.emailLower)) return { ok: false, response: jsonResponse({ error: 'Admin Kedua tidak berhak mengakses operasi kondektur.' }, 403) };
   const data = await store.readState();
   const assignedBuses = data.buses.filter(
     (b) =>
@@ -1091,6 +1118,7 @@ export async function handleApiRequest(
         .filter((r) => caller.isAdmin || assignedBusIds.includes(r.busId))
         .map((r) => r.id);
 
+      const secondaryRole = caller.isAdmin ? null : await store.getSecondaryAdmin(caller.emailLower);
       const payload: AuthMeResponse = {
         authenticated: true,
         uid: caller.uid,
@@ -1098,12 +1126,13 @@ export async function handleApiRequest(
         emailVerified: caller.emailVerified,
         roles: {
           isAdmin: caller.isAdmin,
-          isBoss: Boolean(boss) || caller.isAdmin,
-          isConductor: assignedBuses.length > 0 || caller.isAdmin,
+          isSecondaryAdmin: caller.emailVerified && secondaryRole?.active === true,
+          isBoss: !secondaryRole && (Boolean(boss) || caller.isAdmin),
+          isConductor: !secondaryRole && (assignedBuses.length > 0 || caller.isAdmin),
         },
-        bossId: boss?.id ?? (caller.isAdmin ? data.bosses[0]?.id ?? null : null),
-        assignedBusIds,
-        assignedRouteIds,
+        bossId: secondaryRole ? null : (boss?.id ?? (caller.isAdmin ? data.bosses[0]?.id ?? null : null)),
+        assignedBusIds: secondaryRole ? [] : assignedBusIds,
+        assignedRouteIds: secondaryRole ? [] : assignedRouteIds,
       };
       return jsonResponse(payload);
     }
@@ -1116,7 +1145,7 @@ export async function handleApiRequest(
 
     if (method === 'GET' && path === '/api/payment-qr/active') {
       const data = await store.readState();
-      const activeQr = getActivePaymentQr(data);
+      const activeQr = null as PaymentQrConfig | null;
       return jsonResponse({
         activePaymentQr: activeQr
           ? {
@@ -1211,6 +1240,7 @@ export async function handleApiRequest(
         }
       }
 
+      if (conductorCaller && !conductorCaller.isAdmin && await store.getSecondaryAdmin(conductorCaller.emailLower)) return jsonResponse({ error: 'Admin Kedua tidak berhak membuat pesanan kondektur.' }, 403);
       type LockOutcome =
         | { ok: false; statusCode: number; error: string; conflict?: number[] }
         | { ok: true; booking: BookingRecord };
@@ -1265,7 +1295,15 @@ export async function handleApiRequest(
           };
         }
 
-        const bus = data.buses.find((b) => b.id === route.busId) ?? data.buses[0];
+        const bus = data.buses.find((b) => b.id === route.busId);
+        if (!bus || !bus.active) return { ok: false, statusCode: 400, error: 'Armada tidak aktif.' };
+        const receiver = (bus.ownerBossEmail || '').trim().toLowerCase();
+        const receiverRole = receiver ? await store.getSecondaryAdmin(receiver) : null;
+        const destination = receiverRole?.active && receiverRole.regionSlot ? await store.getSecondaryPayment(receiver) : null;
+        if (!destination || (!destination.qrPayload && !destination.accountNumber)) {
+          return { ok: false, statusCode: 503, error: 'Rekening / QRIS Admin Kedua untuk bus ini belum tersedia. Jangan melakukan pembayaran.' };
+        }
+        if (availableTokens(await store.getRegionQuota(receiver)) < 1) return { ok: false, statusCode: 409, error: 'Token daerah habis. Hubungi Admin Utama untuk isi ulang.' };
         if (source === 'kondektur') {
           if (
             conductorCaller &&
@@ -1359,7 +1397,6 @@ export async function handleApiRequest(
         const totalPrice = uniqueSeats.length * fare.pricePerSeat;
         const commissionAmount = uniqueSeats.length * fare.commissionPerSeat;
         const netBusRevenue = totalPrice - commissionAmount;
-        const activePaymentQr = getActivePaymentQr(data);
         const now = new Date();
         const holdExpiresAt = new Date(now.getTime() + PAYMENT_HOLD_MINUTES * 60_000).toISOString();
 
@@ -1400,6 +1437,8 @@ export async function handleApiRequest(
           busId: bus?.id ?? route.busId,
           busName: bus?.name ?? BUS_BRAND,
           busCodeNumber: bus?.codeNumber ?? 'M3C-01',
+          busPoName: bus?.poName || '',
+          busVehicleCode: bus?.vehicleCode || bus?.codeNumber || '',
           ownerBossEmail: bus?.ownerBossEmail || boss?.ownerEmail || CENTRAL_ADMIN_EMAIL,
           conductorEmail: bus?.conductorEmail || CENTRAL_ADMIN_EMAIL,
           date,
@@ -1410,8 +1449,10 @@ export async function handleApiRequest(
           commissionAmount,
           netBusRevenue,
           totalPrice,
-          paymentQrId: activePaymentQr?.id || DEFAULT_PAYMENT_QR.id,
-          paymentQrLabel: activePaymentQr?.label || 'QRIS Resmi M3CAR BUS',
+          secondaryPayment: { ...destination },
+          secondaryPaymentEmail: receiver,
+          regionSlot: receiverRole!.regionSlot,
+          paymentQrLabel: 'Pembayaran Admin Kedua',
           status: 'booked',
           paymentStatus: 'pending',
           paymentHoldExpiresAt: holdExpiresAt,
@@ -1499,6 +1540,7 @@ export async function handleApiRequest(
       if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
 
       const order = preCheck.order;
+      if (order.secondaryPayment) return jsonResponse({ error: 'Gunakan rekening / QRIS Admin Kedua yang tertera pada pesanan.' }, 409);
       const snapScriptUrl = `${getMidtransSnapBaseUrl(env)}/snap/snap.js`;
       const clientKey = getMidtransClientKey(env) || null;
       const mode: 'sandbox' | 'production' = isMidtransProduction(env) ? 'production' : 'sandbox';
@@ -1633,7 +1675,7 @@ export async function handleApiRequest(
       if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
 
       const serverKey = getMidtransServerKey(env);
-      if (serverKey && preCheck.booking.paymentStatus === 'pending') {
+      if (serverKey && !preCheck.booking.secondaryPayment && preCheck.booking.paymentStatus === 'pending') {
         try {
           const authHeader = stringToBase64(`${serverKey}:`);
           const gwRes = await fetch(
@@ -2082,6 +2124,7 @@ export async function handleApiRequest(
         const order = data.bookings.find((b) => !b.archived && b.id.toUpperCase() === orderId);
         if (!order) return { ok: false, status: 404, error: 'Order tidak ditemukan.' };
 
+        if (order.secondaryPayment) return { ok: false, status: 409, error: 'Pembayaran langsung Admin Kedua memerlukan verifikasi mutasi rekening; gateway umum tidak boleh menyelesaikan pesanan ini.' };
         if (grossAmountNum !== order.totalPrice) {
           return {
             ok: false,
@@ -2979,6 +3022,115 @@ export async function handleApiRequest(
       return jsonResponse(result.data);
     }
 
+    // BUS administration: primary controls operations; secondary sees income only.
+    // Never promote a delegated administrator to the existing financial/full-admin role.
+    if (path === '/api/admin/access' || path === '/api/admin/access/secondary' || path === '/api/admin/access/conductor' || path === '/api/admin/access/income' || path === '/api/admin/access/income/hide' || path === '/api/admin/access/payment' || path === '/api/admin/access/tokens' || path === '/api/admin/access/purge-preview' || path === '/api/admin/access/purge') {
+      const caller = await resolveCaller(request, env, options);
+      if (!caller?.emailVerified) return jsonResponse({ error: 'Login Google terverifikasi wajib.' }, 401);
+      const primary = caller.isAdmin && caller.emailLower === CENTRAL_ADMIN_EMAIL.toLowerCase();
+      const secondaryRecord = primary ? null : await store.getSecondaryAdmin(caller.emailLower);
+      const secondary = secondaryRecord?.active === true && Boolean(secondaryRecord.regionSlot);
+      if (!primary && !secondary) return jsonResponse({ error: 'Akses admin BUS ditolak.' }, 403);
+      const validEmail = (email: string) => email.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+      if (path === '/api/admin/access/payment') {
+        if (!secondary) return jsonResponse({ error: 'Hanya Admin Kedua pemilik rekening yang berhak mengubah rekening / QRIS sendiri.' }, 403);
+        if (method === 'GET') return jsonResponse({ destination: await store.getSecondaryPayment(caller.emailLower) });
+        if (method !== 'PUT') return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
+        const body = await parseJsonBody(request);
+        const field = (key: string) => typeof body[key] === 'string' ? (body[key] as string).trim() : '';
+        const destination: SecondaryPaymentDestination = { bankName: field('bankName'), accountNumber: field('accountNumber'), accountHolder: field('accountHolder'), qrPayload: field('qrPayload') };
+        const hasBank = Boolean(destination.bankName || destination.accountNumber || destination.accountHolder);
+        if ((hasBank && (!destination.bankName || !/^[0-9]{5,30}$/.test(destination.accountNumber) || !destination.accountHolder)) ||
+            (!hasBank && !destination.qrPayload) || destination.bankName.length > 80 || destination.accountHolder.length > 100 ||
+            (destination.qrPayload && (destination.qrPayload.length > 1000 || !validStaticQris(destination.qrPayload)))) {
+          return jsonResponse({ error: 'Lengkapi nama bank, nomor rekening, nama pemilik atau QRIS statis yang sah.' }, 400);
+        }
+        await store.setSecondaryPayment(caller.emailLower, destination);
+        return jsonResponse({ ok: true });
+      }
+      if (path === '/api/admin/access/income/hide') return jsonResponse({ error: 'Riwayat transaksi dan komisi tidak boleh dihapus.' }, 403);
+      if (path === '/api/admin/access/income') {
+        if (!secondary) return jsonResponse({ error: 'Halaman ini khusus Admin Kedua.' }, 403);
+        const data = await store.readState();
+        // Region identity is immutable at checkout. Legacy rows are scoped by their recorded owner email.
+        const eligible = data.bookings.filter(b => isBookingPaymentSettled(b) &&
+          (b.secondaryPaymentEmail || b.ownerBossEmail || '').trim().toLowerCase() === caller.emailLower &&
+          (!b.regionSlot || b.regionSlot === secondaryRecord!.regionSlot));
+        if (method === 'GET' && path === '/api/admin/access/income') {
+          const rows = eligible.map(b => ({
+            id: b.id, code: b.bookingCode, paidAt: b.paymentVerifiedAt || b.createdAt,
+            route: b.route, busName:b.busName, busPoName:b.busPoName, busVehicleCode:b.busVehicleCode||b.busCodeNumber, departureTime:b.departureTime, gross: b.totalPrice, commission: b.commissionAmount ?? 0,
+            net: b.netBusRevenue ?? b.totalPrice - (b.commissionAmount ?? 0),
+          }));
+          const totals = rows.reduce((t, b) => ({ gross: t.gross + b.gross, commission: t.commission + b.commission, net: t.net + b.net }), { gross: 0, commission: 0, net: 0 });
+          const q=await store.getRegionQuota(caller.emailLower);
+          return jsonResponse({ totals, scope: 'own_region', regionName: secondaryRecord!.regionName, regionSlot: secondaryRecord!.regionSlot, tokens: {remaining:q.remaining,used:q.used,available:availableTokens(q)}, rows: rows.sort((a,b) => b.paidAt.localeCompare(a.paidAt)) });
+        }
+        return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
+      }
+      if (!primary) return jsonResponse({ error: 'Kendali BUS hanya untuk Admin Utama.' }, 403);
+      if (method === 'GET' && path === '/api/admin/access') {
+        const data = await store.readState();
+        const admins=await Promise.all((await store.listSecondaryAdmins()).map(async a=>{const q=await store.getRegionQuota(a.email);return {...a,tokens:{remaining:q.remaining,used:q.used,available:availableTokens(q)}};}));
+        return jsonResponse({ primary, admins,
+          buses: data.buses.map(b => ({ id: b.id, name: b.name, codeNumber: b.codeNumber, conductorEmail: b.conductorEmail || '' })) });
+      }
+      if (method === 'PUT' && path === '/api/admin/access/secondary') {
+        if (!primary) return jsonResponse({ error: 'Hanya Admin Utama boleh mengelola Admin Kedua.' }, 403);
+        const body = await parseJsonBody(request);
+        const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        if (!validEmail(email) || email === CENTRAL_ADMIN_EMAIL.toLowerCase() || typeof body.active !== 'boolean')
+          return jsonResponse({ error: 'Email Admin Kedua atau status tidak valid.' }, 400);
+        const previous = await store.getSecondaryAdmin(email);
+        const regionSlot=Number(body.regionSlot ?? previous?.regionSlot);
+        const regionName=typeof body.regionName==='string'?body.regionName.trim():previous?.regionName||'';
+        if(!Number.isInteger(regionSlot)||regionSlot<1||regionSlot>50||!regionName||regionName.length>80)return jsonResponse({error:'Pilih slot daerah 1-50 dan nama daerah.'},400);
+        await store.setSecondaryAdmin({ email, active: body.active, regionSlot, regionName, updatedBy: caller.email, updatedAt: new Date().toISOString() });
+        return jsonResponse({ ok: true });
+      }
+      if (method === 'PUT' && path === '/api/admin/access/tokens') {
+        const body=await parseJsonBody(request);
+        const email=typeof body.email==='string'?body.email.trim().toLowerCase():'';
+        const amount=Number(body.amount), requestId=typeof body.requestId==='string'?body.requestId:'';
+        const admin=await store.getSecondaryAdmin(email);
+        if(!admin?.regionSlot||!Number.isInteger(amount)||amount<1||amount>100000||!/^[a-zA-Z0-9_-]{8,100}$/.test(requestId))return jsonResponse({error:'Daerah atau jumlah token tidak valid.'},400);
+        await store.addRegionTokens(email,amount,requestId,caller.email);
+        return jsonResponse({ok:true});
+      }
+      if (method === 'GET' && path === '/api/admin/access/purge-preview') {
+        const email=(url.searchParams.get('email')||'').trim().toLowerCase();
+        const admin=await store.getSecondaryAdmin(email);
+        if(!admin?.regionSlot)return jsonResponse({error:'Daerah tidak ditemukan.'},404);
+        const data=await store.readState();
+        const bookings=data.bookings.filter(b=>(b.secondaryPaymentEmail||b.ownerBossEmail||'').trim().toLowerCase()===email&&(!b.regionSlot||b.regionSlot===admin.regionSlot));
+        const ids=new Set(bookings.map(b=>b.id));
+        const wallet=data.walletTransactions.filter(w=>w.ownerEmail.trim().toLowerCase()===email||(w.referenceId&&ids.has(w.referenceId)));
+        return jsonResponse({regionName:admin.regionName,bookings:bookings.length,paid:bookings.filter(isBookingPaymentSettled).length,pending:bookings.filter(b=>b.paymentStatus==='pending').length,ledger:wallet.length,backupCount:data.backups.length,canDelete:true,reason:'Penghapusan membatalkan semua tiket daerah, menghapus riwayat dan mengosongkan saldo/token. Tidak mengubah rekening atau pendaftaran.'});
+      }
+      if (method === 'PUT' && path === '/api/admin/access/purge') {
+        const body=await parseJsonBody(request);
+        const email=typeof body.email==='string'?body.email.trim().toLowerCase():'';
+        const admin=await store.getSecondaryAdmin(email);
+        if(!admin?.regionSlot)return jsonResponse({error:'Daerah tidak ditemukan.'},404);
+        if(body.confirmation!==`HAPUS DAERAH ${admin.regionSlot}`||Number(body.regionSlot)!==admin.regionSlot)return jsonResponse({error:'Konfirmasi penghapusan tidak cocok.'},400);
+        const result=await store.withLock(()=>store.purgeRegion(email,admin.regionSlot!));
+        return jsonResponse({ok:true,...result,regionName:admin.regionName});
+      }
+      if (method === 'PUT' && path === '/api/admin/access/conductor') {
+        const body = await parseJsonBody(request);
+        const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const busId = typeof body.busId === 'string' ? body.busId : '';
+        if (!validEmail(email) || !/^[a-zA-Z0-9_-]{1,120}$/.test(busId))
+          return jsonResponse({ error: 'Pilih bus dan masukkan email Google yang sah.' }, 400);
+        const state=await store.readState(), target=state.buses.find(b=>b.id===busId);
+        if(!target)return jsonResponse({error:'Bus tidak ditemukan.'},404);
+        if(state.buses.some(b=>b.id!==busId&&(b.conductorEmail||'').toLowerCase()===email&&(b.ownerBossEmail||'').toLowerCase()!==(target.ownerBossEmail||'').toLowerCase()))return jsonResponse({error:'Kondektur sudah terdaftar pada daerah lain.'},409);
+        if (!await store.assignConductor(busId, email, caller.email)) return jsonResponse({ error: 'Bus tidak ditemukan.' }, 404);
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
+    }
+
     // 7. ADMIN.M3CAR.ID Endpoints
     if (method === 'GET' && path === '/api/admin/overview') {
       const auth = await requireAdmin(request, env, options);
@@ -3211,6 +3363,9 @@ export async function handleApiRequest(
       const body = await parseJsonBody(request);
       const name = typeof body.name === 'string' ? body.name.trim() : '';
       const codeNumber = typeof body.codeNumber === 'string' ? body.codeNumber.trim() : '';
+      const poName = typeof body.poName === 'string' ? body.poName.trim().slice(0,80) : '';
+      const vehicleCode = typeof body.vehicleCode === 'string' ? body.vehicleCode.trim().toUpperCase() : '';
+      if (vehicleCode && !/^[A-Z0-9][A-Z0-9 .\/-]{0,31}$/.test(vehicleCode)) return jsonResponse({error:'Kode PO / kendaraan tidak valid.'},400);
       const seatCount = Math.max(8, Math.min(44, Math.round(Number(body.seatCount) || 20)));
       const seatLayout: SeatLayoutType =
         body.seatLayout === '2-1' || body.seatLayout === '1-2' ? body.seatLayout : '2-2';
@@ -3228,12 +3383,15 @@ export async function handleApiRequest(
 
       const overview = await store.withLock(async () => {
         const data = await store.readState();
+        if(vehicleCode && data.buses.some(b=>(b.vehicleCode||'').toUpperCase().replace(/[^A-Z0-9]/g,'')===vehicleCode.replace(/[^A-Z0-9]/g,'')))throw new RegionQuotaError('Kode PO / kendaraan sudah digunakan.');
         const id = `bus-${slugifyId(name)}-${randomHex(2)}`;
         const boss = ownerBossId ? data.bosses.find((b) => b.id === ownerBossId) : undefined;
         const bus: BusUnit = {
           id,
           name,
           codeNumber,
+          poName,
+          vehicleCode,
           seatCount,
           seatLayout,
           schedules: sanitizeSchedules(
@@ -3248,6 +3406,7 @@ export async function handleApiRequest(
           walletBalance: Math.max(0, Math.round(Number(body.walletBalance) || 0)),
           active: body.active !== false,
         };
+        if (data.buses.some(b=>(b.conductorEmail||'').toLowerCase()===(bus.conductorEmail||'').toLowerCase()&&(b.ownerBossEmail||'').toLowerCase()!==(bus.ownerBossEmail||'').toLowerCase()) && bus.conductorEmail!==CENTRAL_ADMIN_EMAIL) throw new RegionQuotaError('Kondektur sudah terdaftar pada daerah lain.');
         data.buses.push(bus);
         appendAudit(
           data,
@@ -3343,6 +3502,13 @@ export async function handleApiRequest(
         const bus = data.buses.find((b) => b.id === busId);
         if (!bus) return null;
 
+        if (typeof body.poName === 'string') bus.poName=body.poName.trim().slice(0,80);
+        if (typeof body.vehicleCode === 'string') {
+          const code=body.vehicleCode.trim().toUpperCase();
+          if(code && !/^[A-Z0-9][A-Z0-9 .\/-]{0,31}$/.test(code))throw new RegionQuotaError('Kode PO / kendaraan tidak valid.');
+          if(code && data.buses.some(b=>b.id!==bus.id&&(b.vehicleCode||'').toUpperCase().replace(/[^A-Z0-9]/g,'')===code.replace(/[^A-Z0-9]/g,'')))throw new RegionQuotaError('Kode PO / kendaraan sudah digunakan.');
+          bus.vehicleCode=code;
+        }
         if (typeof body.name === 'string' && body.name.trim()) bus.name = body.name.trim();
         if (typeof body.codeNumber === 'string' && body.codeNumber.trim()) {
           bus.codeNumber = body.codeNumber.trim();
@@ -3353,7 +3519,13 @@ export async function handleApiRequest(
         if (body.seatLayout === '2-2' || body.seatLayout === '2-1' || body.seatLayout === '1-2') {
           bus.seatLayout = body.seatLayout;
         }
-        if (body.schedules !== undefined) bus.schedules = sanitizeSchedules(body.schedules, bus.schedules);
+        if (body.schedules !== undefined) {
+          const nextSchedules=sanitizeSchedules(body.schedules,bus.schedules);
+          if(JSON.stringify(nextSchedules)!==JSON.stringify(bus.schedules)){
+            bus.schedules=nextSchedules;
+            for(const route of data.routes.filter(r=>r.busId===bus.id))route.schedules=nextSchedules.map(s=>({...s}));
+          }
+        }
         if (body.ownerBossId !== undefined) {
           const boss =
             typeof body.ownerBossId === 'string'
@@ -3368,6 +3540,7 @@ export async function handleApiRequest(
         }
         if (typeof body.conductorPhone === 'string') bus.conductorPhone = body.conductorPhone.trim();
         if (typeof body.active === 'boolean') bus.active = body.active;
+        if (data.buses.some(b=>b.id!==bus.id&&(b.conductorEmail||'').toLowerCase()===(bus.conductorEmail||'').toLowerCase()&&(b.ownerBossEmail||'').toLowerCase()!==(bus.ownerBossEmail||'').toLowerCase()) && bus.conductorEmail!==CENTRAL_ADMIN_EMAIL) throw new RegionQuotaError('Kondektur sudah terdaftar pada daerah lain.');
 
         appendAudit(
           data,
@@ -4119,8 +4292,9 @@ export async function handleApiRequest(
       const outcome = await store.withLock(async () => {
         const data = await store.readState();
         let restoredCount = 0;
-
+        const purged=await store.getPurgedIdentifiers();
         for (const item of incomingList) {
+          if((await Promise.all([item.id,item.txId,item.bookingCode].filter((x):x is string=>typeof x==='string'&&!!x).map(x=>sha256Hex(x.trim().toUpperCase())))).some(x=>purged.has(x)))continue;
           if (!item.id || !item.passengerName || !item.routeId || !item.date) continue;
           const existing = data.bookings.find((b) => b.id === item.id);
           if (!existing) {
@@ -4372,7 +4546,7 @@ export async function handleApiRequest(
             drivers: data.drivers.length,
           },
         };
-        await store.saveBackupPayload(id, JSON.stringify({ meta, snapshot: data }, null, 2));
+        await store.saveBackupPayload(id, JSON.stringify({ meta, snapshot: data }, null, 2),data);
         data.backups.unshift(meta);
         if (data.backups.length > 25) data.backups = data.backups.slice(0, 25);
         appendAudit(
@@ -4411,6 +4585,7 @@ export async function handleApiRequest(
 
     return jsonResponse({ error: `Endpoint ${method} ${path} tidak ditemukan.` }, 404);
   } catch (err) {
+    if(err instanceof RegionQuotaError)return jsonResponse({error:err.message},409);
     console.error('M3CAR API Error:', err);
     return jsonResponse(
       {

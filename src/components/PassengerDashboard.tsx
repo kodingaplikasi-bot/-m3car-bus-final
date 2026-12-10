@@ -572,13 +572,14 @@ export default function PassengerDashboard({
                 >
                   {routes.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.name} · {formatRupiah(r.basePrice + fare.extraFee)}
+                      {r.name} · {publicConfig?.buses.find(b=>b.id===r.busId)?.name||''} · {publicConfig?.buses.find(b=>b.id===r.busId)?.vehicleCode||''} · {formatRupiah(r.basePrice + fare.extraFee)}
                     </option>
                   ))}
                 </select>
               </div>
             )}
 
+            {activeBus&&<div className="rounded-xl bg-slate-900 p-3 space-y-1"><p className="font-bold text-white">{[activeBus.poName,activeBus.name,activeBus.vehicleCode||activeBus.codeNumber].filter(Boolean).join(' · ')}</p><p className="text-xs text-slate-300">Berangkat: {departureTime} WIB</p></div>}
             {/* Ordered Intermediate Stops */}
             <div>
               <p className="text-[11px] font-medium text-slate-400 mb-1">

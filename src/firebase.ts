@@ -60,7 +60,9 @@ const firebaseConfig = {
 
 export const ADMIN_EMAIL = 'kodingaplikasi@gmail.com';
 export const isFirebaseClientConfigured = Boolean(
-  firebaseConfig.apiKey && firebaseConfig.projectId && firebaseConfig.appId,
+  firebaseConfig.apiKey && firebaseConfig.authDomain && firebaseConfig.projectId && firebaseConfig.appId &&
+    firebaseConfig.firestoreDatabaseId &&
+  (!import.meta.env.PROD || (firebaseConfig.projectId === 'gifted-brand-zv9wh' && firebaseConfig.firestoreDatabaseId === 'ai-studio-remixremixm3carb-f2244539-46a3-4a0c-9785-dbf631a762ed')),
 );
 
 const app: FirebaseApp | null = isFirebaseClientConfigured
@@ -169,7 +171,12 @@ export function subscribePublicSync(onUpdate: (eventType?: string) => void): () 
   return onSnapshot(
     doc(db, 'public_sync', 'state'),
     (snap) => {
-      if (!snap.exists()) return;
+      // A missing initial document is a baseline, not a reason to ignore its creation.
+      if (!snap.exists()) {
+        firstSnapshot = false;
+        lastVersion = null;
+        return;
+      }
 
       const data = snap.data() as { version?: number; eventType?: string } | undefined;
       const version = typeof data?.version === 'number' ? data.version : null;
@@ -177,6 +184,8 @@ export function subscribePublicSync(onUpdate: (eventType?: string) => void): () 
       if (firstSnapshot) {
         firstSnapshot = false;
         lastVersion = version;
+        // Refresh once when attaching: a write may have happened since the initial API load.
+        if (version !== null) onUpdate('config_updated');
         return;
       }
 
@@ -194,7 +203,7 @@ export function subscribePublicSync(onUpdate: (eventType?: string) => void): () 
 export async function signInWithGoogle(): Promise<User> {
   if (!auth || !db) {
     throw new Error(
-      'Konfigurasi Firebase Client (VITE_FIREBASE_API_KEY, VITE_FIREBASE_PROJECT_ID, VITE_FIREBASE_APP_ID) belum diatur di Netlify Environment Variables.',
+      'Konfigurasi Firebase Client (VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, VITE_FIREBASE_PROJECT_ID, VITE_FIREBASE_APP_ID) belum diatur di Netlify Environment Variables.',
     );
   }
 

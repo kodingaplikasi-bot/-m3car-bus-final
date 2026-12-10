@@ -25,6 +25,7 @@ import type {
   PricingSettings,
   RouteDefinition,
   SeatBlockRule,
+  SecondaryPaymentDestination,
   WalletTransactionRecord,
 } from '../types/bus.ts';
 import {
@@ -32,7 +33,7 @@ import {
   getFirebaseDatabaseId,
   getFirebaseProjectId,
 } from './env.ts';
-import { getGoogleAccessToken, randomHex } from './webCrypto.ts';
+import { getGoogleAccessToken, randomHex, sha256Hex } from './webCrypto.ts';
 
 export interface StoreData {
   bookings: BookingRecord[];
@@ -75,7 +76,53 @@ export interface SeatLockReleaseParams {
   orderId?: string;
 }
 
+import { planRegionPurge, scrubRegionBackup, bookingIdentifiers } from './regionPurge.ts';
+
+export interface SecondaryAdmin {
+  email: string;
+  regionSlot?: number;
+  regionName?: string;
+  active: boolean;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface RegionQuota { remaining: number; used: number; holds: Record<string, boolean> }
+export class RegionQuotaError extends Error {}
+function blankQuota(): RegionQuota { return { remaining: 0, used: 0, holds: {} }; }
+function quotaFrom(raw?: Record<string, unknown> | null): RegionQuota {
+  const remaining = Number(raw?.remaining ?? 0), used = Number(raw?.used ?? 0);
+  if (!Number.isSafeInteger(remaining) || remaining < 0 || !Number.isSafeInteger(used) || used < 0) throw new RegionQuotaError('Data token tidak valid.');
+  const holds = raw?.holds && typeof raw.holds === 'object' ? raw.holds as Record<string, boolean> : {};
+  return { remaining, used, holds: { ...holds } };
+}
+export function availableTokens(q: RegionQuota) { return Math.max(0, q.remaining - Object.keys(q.holds).length); }
+function applyQuotaChanges(q: RegionQuota, before: BookingRecord | undefined, after: BookingRecord) {
+  if (after.tokenConsumed === true && before?.tokenConsumed === true) return;
+  const paid = after.paymentStatus === 'paid' || after.paymentStatus === 'recovered';
+  if (!before && after.paymentStatus === 'pending') {
+    if (availableTokens(q) < 1 || Object.keys(q.holds).length >= 500) throw new RegionQuotaError('Token booking daerah habis / sedang dipesan.');
+    q.holds[after.id] = true;
+  } else if (paid && before?.tokenConsumed !== true) {
+    if (!q.holds[after.id] || q.remaining < 1) throw new RegionQuotaError('Reservasi token tidak tersedia. Hubungi Admin Utama.');
+    delete q.holds[after.id]; q.remaining--; q.used++; after.tokenConsumed = true;
+  } else if (after.paymentStatus === 'cancelled' || after.paymentStatus === 'failed') {
+    delete q.holds[after.id];
+  }
+}
+
+export interface PurgeResult { bookings:number; ledger:number; topups:number; backups:number; tokenRefills:number }
 export interface StoreAdapter {
+  purgeRegion(email:string,slot:number):Promise<PurgeResult>;
+  getPurgedIdentifiers():Promise<Set<string>>;
+  getRegionQuota(email: string): Promise<RegionQuota>;
+  addRegionTokens(email: string, amount: number, requestId: string, actor: string): Promise<void>;
+  getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null>;
+  getSecondaryPayment(email: string): Promise<SecondaryPaymentDestination | null>;
+  setSecondaryPayment(email: string, destination: SecondaryPaymentDestination): Promise<void>;
+  listSecondaryAdmins(): Promise<SecondaryAdmin[]>;
+  setSecondaryAdmin(record: SecondaryAdmin): Promise<void>;
+  assignConductor(busId: string, email: string, actor: string): Promise<boolean>;
   readonly mode: 'firestore' | 'memory';
   readState(): Promise<StoreData>;
   saveState(
@@ -97,7 +144,7 @@ export interface StoreAdapter {
     orderId: string;
   }): Promise<void>;
   releaseSeatLocks(params: SeatLockReleaseParams): Promise<void>;
-  saveBackupPayload(backupId: string, jsonText: string): Promise<void>;
+  saveBackupPayload(backupId: string, jsonText: string, snapshot?:StoreData): Promise<void>;
   readBackupPayload(backupId: string): Promise<string | null>;
 }
 
@@ -346,6 +393,65 @@ export class MemoryStore implements StoreAdapter {
   private lockChain: Promise<void> = Promise.resolve();
   private seatLocks = new Map<string, MemorySeatLock>();
   private backupPayloads = new Map<string, string>();
+  private secondaryAdmins = new Map<string, SecondaryAdmin>();
+  private quotas = new Map<string, RegionQuota>();
+  private tokenRefills = new Set<string>();
+  private purgedIdentifiers = new Set<string>();
+  private purgedRefills = new Set<string>();
+  private revision = 0;
+  private stateRevisions = new WeakMap<StoreData,number>();
+  async getPurgedIdentifiers(){return new Set(this.purgedIdentifiers);}
+  async purgeRegion(email:string,slot:number):Promise<PurgeResult>{
+    const next=cleanPlain(this.data);
+    const plan=planRegionPurge(next,email,slot);
+    const backups=new Map<string,string>();
+    const identifiers=new Set(plan.identifiers);
+    for(const [id,raw] of this.backupPayloads){
+      const b=scrubRegionBackup(raw,email,slot);backups.set(id,b.payload);
+      for(const key of b.plan.identifiers)identifiers.add(key);
+      const meta=next.backups.find(m=>m.id===id);if(meta)meta.recordCounts.bookings=b.bookingCount;
+    }
+    const hashes=await Promise.all([...identifiers].map(id=>sha256Hex(id)));
+    const refillKeys=[...this.tokenRefills].filter(k=>k.startsWith(email+':'));
+    const refillHashes=await Promise.all(refillKeys.map(k=>sha256Hex(k)));
+    for(const [key,lock] of this.seatLocks)if(identifiers.has(lock.orderId.toUpperCase()))this.seatLocks.delete(key);
+    this.data=next;this.backupPayloads=backups;
+    this.quotas.delete(email);
+    for(const key of refillKeys)this.tokenRefills.delete(key);
+    for(const hash of hashes)this.purgedIdentifiers.add(hash);
+    for(const hash of refillHashes)this.purgedRefills.add(hash);
+    this.revision++;
+    return {bookings:plan.bookings,ledger:plan.ledger,topups:plan.topups,backups:backups.size,tokenRefills:refillKeys.length};
+  }
+  async getRegionQuota(email: string) { return quotaFrom(this.quotas.get(email) as unknown as Record<string,unknown>); }
+  async addRegionTokens(email: string, amount: number, requestId: string, _actor: string) {
+    const key = email + ':' + requestId;
+    if (this.tokenRefills.has(key) || this.purgedRefills.has(await sha256Hex(key))) return;
+    const q = await this.getRegionQuota(email);
+    if (!Number.isSafeInteger(amount) || amount < 1 || q.remaining + amount > 1000000) throw new RegionQuotaError('Jumlah token tidak valid.');
+    q.remaining += amount; this.quotas.set(email,q); this.tokenRefills.add(key);
+  }
+  private secondaryPayments = new Map<string, SecondaryPaymentDestination>();
+  async getSecondaryPayment(email: string) { return this.secondaryPayments.get(email) ?? null; }
+  async setSecondaryPayment(email: string, destination: SecondaryPaymentDestination) { this.secondaryPayments.set(email, { ...destination }); }
+
+  async getSecondaryAdmin(email: string) {
+    return this.secondaryAdmins.get(email) ?? null;
+  }
+  async listSecondaryAdmins() { return [...this.secondaryAdmins.values()]; }
+  async setSecondaryAdmin(record: SecondaryAdmin) {
+    if (!Number.isInteger(record.regionSlot) || record.regionSlot! < 1 || record.regionSlot! > 50 || !record.regionName) throw new RegionQuotaError('Daerah wajib diisi (slot 1-50).');
+    const previous = this.secondaryAdmins.get(record.email);
+    if (previous?.regionSlot && previous.regionSlot !== record.regionSlot) throw new RegionQuotaError('Slot daerah tidak boleh dipindahkan.');
+    if ([...this.secondaryAdmins.values()].some(a => a.email !== record.email && (a.regionSlot === record.regionSlot || a.regionName?.toLowerCase() === record.regionName!.toLowerCase()))) throw new RegionQuotaError('Daerah sudah terdaftar.');
+    this.secondaryAdmins.set(record.email, { ...record });
+  }
+  async assignConductor(busId: string, email: string, _actor: string) {
+    const bus = this.data.buses.find(b => b.id === busId);
+    if (!bus) return false;
+    bus.conductorEmail = email;
+    return true;
+  }
   public readonly syncListeners = new Set<(meta: SyncBroadcastMeta) => void>();
 
   constructor(initialData?: StoreData) {
@@ -353,7 +459,7 @@ export class MemoryStore implements StoreAdapter {
   }
 
   async readState(): Promise<StoreData> {
-    return JSON.parse(JSON.stringify(this.data)) as StoreData;
+    const data=JSON.parse(JSON.stringify(this.data)) as StoreData;this.stateRevisions.set(data,this.revision);return data;
   }
 
   async saveState(
@@ -363,7 +469,19 @@ export class MemoryStore implements StoreAdapter {
       deletedDocs?: Array<{ collection: string; id: string }>;
     },
   ): Promise<void> {
+    if(this.stateRevisions.get(next)!==this.revision)throw new RegionQuotaError('Data telah berubah; muat ulang.');
+    for(const b of next.bookings)if((await Promise.all(bookingIdentifiers(b).map(k=>sha256Hex(k)))).some(k=>this.purgedIdentifiers.has(k)))throw new RegionQuotaError('Transaksi yang dihapus tidak dapat dipulihkan.');
+    const quotaUpdates = new Map<string, RegionQuota>();
+    for (const b of next.bookings) {
+      if (!b.secondaryPaymentEmail) continue;
+      const old = this.data.bookings.find(x=>x.id===b.id);
+      if (old?.paymentStatus === b.paymentStatus) continue;
+      const q = quotaUpdates.get(b.secondaryPaymentEmail) ?? await this.getRegionQuota(b.secondaryPaymentEmail);
+      applyQuotaChanges(q,old,b); quotaUpdates.set(b.secondaryPaymentEmail,q);
+    }
     this.data = JSON.parse(JSON.stringify(next)) as StoreData;
+    this.revision++;this.stateRevisions.set(next,this.revision);
+    for (const [email,q] of quotaUpdates) this.quotas.set(email,q);
     if (options?.syncMeta) {
       for (const listener of this.syncListeners) {
         try {
@@ -448,7 +566,8 @@ export class MemoryStore implements StoreAdapter {
     }
   }
 
-  async saveBackupPayload(backupId: string, jsonText: string): Promise<void> {
+  async saveBackupPayload(backupId: string, jsonText: string,snapshot?:StoreData): Promise<void> {
+    if(snapshot&&this.stateRevisions.get(snapshot)!==this.revision)throw new RegionQuotaError('Snapshot kedaluwarsa.');
     this.backupPayloads.set(backupId, jsonText);
   }
 
@@ -562,6 +681,8 @@ export class FirestoreRestStore implements StoreAdapter {
   private readonly docsBaseUrl: string;
   private lockChain: Promise<void> = Promise.resolve();
   private lastKnownDocs = new Map<string, string>();
+  private bookingBaselines = new WeakMap<StoreData, Map<string, BookingRecord>>();
+  private stateFences = new WeakMap<StoreData,FsDocument|null>();
   private syncVersionCounter = 0;
 
   constructor(env: AppEnv) {
@@ -578,6 +699,125 @@ export class FirestoreRestStore implements StoreAdapter {
     this.docsBaseUrl = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents`;
   }
 
+  async getSecondaryPayment(email: string): Promise<SecondaryPaymentDestination | null> {
+    const row = await this.getDoc('bus_secondary_payment', await sha256Hex(email), await this.getToken());
+    if (!row || row.ownerEmail !== email) return null;
+    return { bankName: String(row.bankName || ''), accountNumber: String(row.accountNumber || ''), accountHolder: String(row.accountHolder || ''), qrPayload: String(row.qrPayload || '') };
+  }
+  async setSecondaryPayment(email: string, destination: SecondaryPaymentDestination): Promise<void> {
+    const token = await this.getToken();
+    await this.commitWrites([{ update: {
+      name: this.docResourceName('bus_secondary_payment', await sha256Hex(email)),
+      fields: toFsFields({ ...destination, ownerEmail: email, updatedAt: new Date().toISOString() }),
+    } }], token);
+  }
+  async getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null> {
+    const d = await this.getDoc('bus_secondary_admins', await sha256Hex(email), await this.getToken());
+    return d && d.email === email && typeof d.active === 'boolean' ? d as unknown as SecondaryAdmin : null;
+  }
+  async listSecondaryAdmins(): Promise<SecondaryAdmin[]> {
+    const rows = await this.listCollection('bus_secondary_admins', await this.getToken());
+    return rows.filter(d => typeof d.email === 'string' && typeof d.active === 'boolean') as unknown as SecondaryAdmin[];
+  }
+  private async readVersioned(collection: string, id: string, token: string): Promise<FsDocument|null> {
+    const res=await fetch(this.docsBaseUrl+'/'+collection+'/'+safeDocId(id),{headers:{Authorization:'Bearer '+token}});
+    if(res.status===404)return null;
+    if(!res.ok)throw new RegionQuotaError('Gagal membaca data daerah.');
+    return await res.json() as FsDocument;
+  }
+  private versionedWrite(collection:string,id:string,fields:Record<string,unknown>,old:FsDocument|null) {
+    return {update:{name:this.docResourceName(collection,id),fields:toFsFields(fields)},currentDocument:old?.updateTime?{updateTime:old.updateTime}:{exists:false}};
+  }
+  async setSecondaryAdmin(record: SecondaryAdmin): Promise<void> {
+    if (!Number.isInteger(record.regionSlot) || record.regionSlot!<1 || record.regionSlot!>50 || !record.regionName) throw new RegionQuotaError('Daerah wajib diisi (slot 1-50).');
+    const token=await this.getToken(), id=await sha256Hex(record.email);
+    const slot=String(record.regionSlot), nameId=await sha256Hex(record.regionName.toLowerCase());
+    const [old,slotDoc,nameDoc]=await Promise.all([this.readVersioned('bus_secondary_admins',id,token),this.readVersioned('bus_region_slots',slot,token),this.readVersioned('bus_region_names',nameId,token)]);
+    const previous=fromFsFields(old?.fields);
+    if(previous.regionSlot && (previous.regionSlot!==record.regionSlot || previous.regionName!==record.regionName)) throw new RegionQuotaError('Identitas daerah tidak boleh dipindahkan.');
+    if([slotDoc,nameDoc].some(d=>d && fromFsFields(d.fields).email!==record.email))throw new RegionQuotaError('Daerah sudah terdaftar.');
+    await this.commitWrites([
+      this.versionedWrite('bus_secondary_admins',id,{...record},old),
+      this.versionedWrite('bus_region_slots',slot,{email:record.email,regionName:record.regionName},slotDoc),
+      this.versionedWrite('bus_region_names',nameId,{email:record.email,regionSlot:record.regionSlot},nameDoc),
+    ],token);
+  }
+  async getRegionQuota(email:string): Promise<RegionQuota> {
+    const doc=await this.readVersioned('bus_region_tokens',await sha256Hex(email),await this.getToken());
+    return quotaFrom(fromFsFields(doc?.fields));
+  }
+  async addRegionTokens(email:string,amount:number,requestId:string,actor:string):Promise<void> {
+    const token=await this.getToken(), id=await sha256Hex(email), logId=await sha256Hex(email+':'+requestId);
+    const [old,log,marker,fence]=await Promise.all([this.readVersioned('bus_region_tokens',id,token),this.readVersioned('bus_token_refills',logId,token),this.readVersioned('bus_purge_markers',id,token),this.readVersioned('bus_state_fence','global',token)]);
+    const oldRefills=fromFsFields(marker?.fields).refills;
+    if(log||(Array.isArray(oldRefills)&&oldRefills.includes(logId)))return;
+    const q=quotaFrom(fromFsFields(old?.fields));
+    if(!Number.isSafeInteger(amount)||amount<1||q.remaining+amount>1000000)throw new RegionQuotaError('Jumlah token tidak valid.');
+    q.remaining+=amount;
+    await this.commitWrites([this.versionedWrite('bus_region_tokens',id,{...q,email},old),this.versionedWrite('bus_token_refills',logId,{email,amount,actor,createdAt:new Date().toISOString()},null),this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence)],token);
+  }
+  async getPurgedIdentifiers():Promise<Set<string>>{
+    const rows=await this.listCollection('bus_purge_markers',await this.getToken());
+    return new Set(rows.flatMap(r=>Array.isArray(r.identifiers)?r.identifiers.filter((h):h is string=>typeof h==='string'):[]));
+  }
+  async purgeRegion(email:string,slot:number):Promise<PurgeResult>{
+    const token=await this.getToken(),id=await sha256Hex(email);
+    const data=await this.readState(),fence=this.stateFences.get(data)??null;
+    const plan=planRegionPurge(data,email,slot);
+    const [backupRows,refillRows,locks,marker,quota]=await Promise.all([
+      this.listCollection('backup_payloads',token,true),this.listCollection('bus_token_refills',token,true),
+      this.listCollection('seat_locks',token,true),this.readVersioned('bus_purge_markers',id,token),this.readVersioned('bus_region_tokens',id,token),
+    ]);
+    const identifiers=new Set(plan.identifiers);
+    const writes:Array<Record<string,unknown>>=plan.deletes.map(d=>({delete:this.docResourceName(d.collection,d.id)}));
+    for(const busId of plan.buses)writes.push({update:{name:this.docResourceName('buses',busId),fields:toFsFields({walletBalance:0})},updateMask:{fieldPaths:['walletBalance']},currentDocument:{exists:true}});
+    for(const bossId of plan.bosses)writes.push({update:{name:this.docResourceName('bosses',bossId),fields:toFsFields({walletBalance:0})},updateMask:{fieldPaths:['walletBalance']},currentDocument:{exists:true}});
+    for(const row of backupRows){
+      if(typeof row.payloadJson!=='string'||typeof row.__docId!=='string')throw new RegionQuotaError('Cadangan tidak dapat dibaca; tidak ada data dihapus.');
+      const b=scrubRegionBackup(row.payloadJson,email,slot);
+      for(const key of b.plan.identifiers)identifiers.add(key);
+      if(b.payload!==row.payloadJson){
+        writes.push({update:{name:this.docResourceName('backup_payloads',row.__docId),fields:toFsFields({payloadJson:b.payload})},updateMask:{fieldPaths:['payloadJson']},currentDocument:{exists:true}});
+        const meta=data.backups.find(m=>m.id===row.__docId);
+        if(meta)writes.push({update:{name:this.docResourceName('backups',meta.id),fields:toFsFields({recordCounts:{...meta.recordCounts,bookings:b.bookingCount}})},updateMask:{fieldPaths:['recordCounts']},currentDocument:{exists:true}});
+      }
+    }
+    for(const lock of locks)if(typeof lock.orderId==='string'&&identifiers.has(lock.orderId.toUpperCase())){const old=await this.readVersioned('seat_locks',String(lock.__docId),token);if(old&&fromFsFields(old.fields).orderId===lock.orderId)writes.push({delete:this.docResourceName('seat_locks',String(lock.__docId)),currentDocument:{updateTime:old.updateTime}});}
+    const refills=refillRows.filter(r=>r.email===email);
+    for(const r of refills)writes.push({delete:this.docResourceName('bus_token_refills',String(r.__docId))});
+    if(quota)writes.push({delete:this.docResourceName('bus_region_tokens',id)});
+    const prior=fromFsFields(marker?.fields);
+    const hashes=[...new Set([...(Array.isArray(prior.identifiers)?prior.identifiers:[]),...await Promise.all([...identifiers].map(k=>sha256Hex(k)))])];
+    const refillHashes=[...new Set([...(Array.isArray(prior.refills)?prior.refills:[]),...refills.map(r=>String(r.__docId))])];
+    if(hashes.length+refillHashes.length>10000)throw new RegionQuotaError('Batas penanda penghapusan tercapai; tidak ada data dihapus.');
+    writes.push(this.versionedWrite('bus_purge_markers',id,{identifiers:hashes,refills:refillHashes},marker));
+    writes.push(this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence));
+    writes.push({update:{name:this.docResourceName('public_sync','state'),fields:toFsFields({id:'state',version:Date.now(),lastEvent:'region_purged',updatedAt:new Date().toISOString()})}});
+    if(writes.length>400)throw new RegionQuotaError('Penghapusan melebihi 400 operasi atomik; tidak ada data dihapus.');
+    await this.commitWrites(writes,token);
+    this.lastKnownDocs.clear();
+    return {bookings:plan.bookings,ledger:plan.ledger,topups:plan.topups,backups:backupRows.length,tokenRefills:refills.length};
+  }
+  async assignConductor(busId: string, email: string, actor: string): Promise<boolean> {
+    const token = await this.getToken();
+    const existing = await this.getDoc('buses', busId, token);
+    if (!existing) return false;
+    const now = new Date().toISOString();
+    await this.commitWrites([
+      { update: { name: this.docResourceName('buses', busId), fields: toFsFields({ conductorEmail: email }) },
+        updateMask: { fieldPaths: ['conductorEmail'] }, currentDocument: { exists: true } },
+      { update: { name: this.docResourceName('bus_access_audit', randomHex(16)),
+        fields: toFsFields({ busId, email, actor, updatedAt: now }) } },
+    ], token);
+    return true;
+  }
+
+  async checkConnection(): Promise<boolean> {
+    const token = await this.getToken();
+    const response = await fetch(this.docsBaseUrl+'/system_settings?pageSize=1', {headers:{Authorization:'Bearer '+token}});
+    return response.ok;
+  }
+
   private async getToken(): Promise<string> {
     return getGoogleAccessToken(this.clientEmail, this.privateKey);
   }
@@ -586,7 +826,7 @@ export class FirestoreRestStore implements StoreAdapter {
     return `${this.dbRootPath}/documents/${collection}/${safeDocId(docId)}`;
   }
 
-  private async listCollection(collection: string, token: string): Promise<Array<Record<string, unknown>>> {
+  private async listCollection(collection: string, token: string, includeDocId=false): Promise<Array<Record<string, unknown>>> {
     const results: Array<Record<string, unknown>> = [];
     let pageToken = '';
     do {
@@ -606,7 +846,7 @@ export class FirestoreRestStore implements StoreAdapter {
         const rawId = d.name?.split('/').pop() || '';
         const cacheKey = `${collection}/${rawId}`;
         this.lastKnownDocs.set(cacheKey, JSON.stringify(parsed));
-        results.push(parsed);
+        results.push(includeDocId?{...parsed,__docId:rawId}:parsed);
       }
       pageToken = json.nextPageToken || '';
     } while (pageToken);
@@ -666,6 +906,7 @@ export class FirestoreRestStore implements StoreAdapter {
 
   async readState(): Promise<StoreData> {
     const token = await this.getToken();
+    const fence=await this.readVersioned('bus_state_fence','global',token);
     const [
       routesRaw,
       busesRaw,
@@ -705,6 +946,7 @@ export class FirestoreRestStore implements StoreAdapter {
 
     if (isFreshDatabase) {
       const bootstrap = createCleanBootstrapStore();
+      this.stateFences.set(bootstrap,fence);
       await this.saveState(bootstrap, {
         syncMeta: { eventType: 'bootstrap_initialized' },
       });
@@ -767,6 +1009,10 @@ export class FirestoreRestStore implements StoreAdapter {
       generalSettings: { ...DEFAULT_GENERAL_SETTINGS, ...generalSettings },
     });
 
+    const afterFence=await this.readVersioned('bus_state_fence','global',token);
+    if(afterFence?.updateTime!==fence?.updateTime)throw new RegionQuotaError('Data berubah saat dibaca; coba lagi.');
+    this.stateFences.set(hydrated,fence);
+    this.bookingBaselines.set(hydrated,new Map(hydrated.bookings.map(b=>[b.id,cleanPlain(b)])));
     return hydrated;
   }
 
@@ -804,6 +1050,21 @@ export class FirestoreRestStore implements StoreAdapter {
     const token = await this.getToken();
     const writes: Array<Record<string, unknown>> = [];
     const nextCacheEntries = new Map<string, string>();
+    if(!this.stateFences.has(next))throw new RegionQuotaError('Snapshot tidak sah; muat ulang.');
+    const fence=this.stateFences.get(next)??null;
+    const baseline=this.bookingBaselines.get(next) ?? new Map<string,BookingRecord>();
+    const purged=await this.getPurgedIdentifiers();
+    for(const b of next.bookings)if(!baseline.has(b.id)&&(await Promise.all(bookingIdentifiers(b).map(k=>sha256Hex(k)))).some(k=>purged.has(k)))throw new RegionQuotaError('Transaksi yang dihapus tidak dapat dipulihkan.');
+    const quotaUpdates=new Map<string,{id:string,old:FsDocument|null,q:RegionQuota}>();
+    for(const b of next.bookings){
+      if(!b.secondaryPaymentEmail)continue;
+      const old=baseline.get(b.id);
+      if(old?.paymentStatus===b.paymentStatus)continue;
+      let entry=quotaUpdates.get(b.secondaryPaymentEmail);
+      if(!entry){const id=await sha256Hex(b.secondaryPaymentEmail);const doc=await this.readVersioned('bus_region_tokens',id,token);entry={id,old:doc,q:quotaFrom(fromFsFields(doc?.fields))};quotaUpdates.set(b.secondaryPaymentEmail,entry);}
+      applyQuotaChanges(entry.q,old,b);
+    }
+    for(const [email,entry] of quotaUpdates)writes.push(this.versionedWrite('bus_region_tokens',entry.id,{...entry.q,email},entry.old));
 
     this.stageCollectionWrites('routes', next.routes as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
     this.stageCollectionWrites('buses', next.buses as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
@@ -881,7 +1142,13 @@ export class FirestoreRestStore implements StoreAdapter {
       });
     }
 
+    const revision=randomHex(16);
+    writes.push(this.versionedWrite('bus_state_fence','global',{revision},fence));
+    if(writes.length>400)throw new RegionQuotaError('Operasi terlalu besar untuk commit atomik; tidak ada data diubah.');
     await this.commitWrites(writes, token);
+    const committedFence=await this.readVersioned('bus_state_fence','global',token);
+    if(fromFsFields(committedFence?.fields).revision===revision)this.stateFences.set(next,committedFence);else this.stateFences.delete(next);
+    this.bookingBaselines.set(next,new Map(next.bookings.map(b=>[b.id,cleanPlain(b)])));
     for (const [k, v] of nextCacheEntries.entries()) {
       this.lastKnownDocs.set(k, v);
     }
@@ -1006,51 +1273,37 @@ export class FirestoreRestStore implements StoreAdapter {
     }
   }
 
-  async markSeatLocksPaid(params: {
-    routeId: string;
-    date: string;
-    departureTime: string;
-    seatNumbers: number[];
-    orderId: string;
-  }): Promise<void> {
-    const token = await this.getToken();
-    const nowIso = new Date().toISOString();
-    const writes = params.seatNumbers.map((seat) => {
-      const docId = this.seatLockDocId(params.routeId, params.date, params.departureTime, seat);
-      return {
-        update: {
-          name: this.docResourceName('seat_locks', docId),
-          fields: toFsFields({
-            id: docId,
-            routeId: params.routeId,
-            date: params.date,
-            departureTime: params.departureTime,
-            seatNumber: seat,
-            orderId: params.orderId,
-            status: 'paid',
-            holdExpiresAt: '2099-12-31T23:59:59.000Z',
-            updatedAt: nowIso,
-          }),
-        },
-      };
-    });
-    await this.commitWrites(writes, token);
+  async markSeatLocksPaid(params: {routeId:string;date:string;departureTime:string;seatNumbers:number[];orderId:string}):Promise<void>{
+    const token=await this.getToken();
+    const writes:Array<Record<string,unknown>>=[];
+    for(const seat of params.seatNumbers){
+      const id=this.seatLockDocId(params.routeId,params.date,params.departureTime,seat);
+      const old=await this.readVersioned('seat_locks',id,token);
+      if(!old)continue;
+      const fields=fromFsFields(old.fields);
+      if(fields.orderId!==params.orderId)throw new RegionQuotaError('Kursi sudah dipakai pesanan lain.');
+      writes.push(this.versionedWrite('seat_locks',id,{...fields,status:'paid',holdExpiresAt:'2099-12-31T23:59:59.000Z',updatedAt:new Date().toISOString()},old));
+    }
+    await this.commitWrites(writes,token);
+  }
+  async releaseSeatLocks(params:SeatLockReleaseParams):Promise<void>{
+    const token=await this.getToken();
+    const writes:Array<Record<string,unknown>>=[];
+    for(const seat of params.seatNumbers){
+      const id=this.seatLockDocId(params.routeId,params.date,params.departureTime,seat);
+      const old=await this.readVersioned('seat_locks',id,token);
+      if(!old|| (params.orderId&&fromFsFields(old.fields).orderId!==params.orderId))continue;
+      writes.push({delete:this.docResourceName('seat_locks',id),currentDocument:{updateTime:old.updateTime}});
+    }
+    await this.commitWrites(writes,token);
   }
 
-  async releaseSeatLocks(params: SeatLockReleaseParams): Promise<void> {
+  async saveBackupPayload(backupId: string, jsonText: string,snapshot?:StoreData): Promise<void> {
     const token = await this.getToken();
-    const writes = params.seatNumbers.map((seat) => ({
-      delete: this.docResourceName(
-        'seat_locks',
-        this.seatLockDocId(params.routeId, params.date, params.departureTime, seat),
-      ),
-    }));
-    await this.commitWrites(writes, token).catch(() => undefined);
-  }
-
-  async saveBackupPayload(backupId: string, jsonText: string): Promise<void> {
-    const token = await this.getToken();
+    if(!snapshot||!this.stateFences.has(snapshot))throw new RegionQuotaError('Snapshot tidak sah.');
+    const fence=this.stateFences.get(snapshot)??null;
     const docId = safeDocId(backupId);
+    const revision=randomHex(16);
     await this.commitWrites(
       [
         {
@@ -1063,9 +1316,12 @@ export class FirestoreRestStore implements StoreAdapter {
             }),
           },
         },
+        this.versionedWrite('bus_state_fence','global',{revision},fence),
       ],
       token,
     );
+    const committedFence=await this.readVersioned('bus_state_fence','global',token);
+    if(fromFsFields(committedFence?.fields).revision===revision)this.stateFences.set(snapshot,committedFence);else this.stateFences.delete(snapshot);
   }
 
   async readBackupPayload(backupId: string): Promise<string | null> {

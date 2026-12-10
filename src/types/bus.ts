@@ -47,6 +47,8 @@ export interface RouteDirectionConfig {
 }
 
 export interface BusUnit {
+  poName?:string;
+  vehicleCode?:string;
   id: string;
   name: string;
   codeNumber: string;
@@ -244,6 +246,13 @@ export interface PublicSeatState {
   status: SeatAvailabilityStatus;
 }
 
+export interface SecondaryPaymentDestination {
+  bankName: string;
+  accountNumber: string;
+  accountHolder: string;
+  qrPayload: string;
+}
+
 export interface BookingRecord {
   id: string; // Order ID (ORD-...) for new orders or legacy M3C-... ID
   txId: string;
@@ -261,6 +270,8 @@ export interface BookingRecord {
   busId?: string;
   busName?: string;
   busCodeNumber?: string;
+  busPoName?:string;
+  busVehicleCode?:string;
   ownerBossEmail?: string;
   conductorEmail?: string;
   date: string;
@@ -272,6 +283,10 @@ export interface BookingRecord {
   netBusRevenue?: number;
   totalPrice: number;
   paymentQrId?: string;
+  secondaryPayment?: SecondaryPaymentDestination;
+  secondaryPaymentEmail?: string;
+  regionSlot?: number;
+  tokenConsumed?: boolean;
   paymentQrLabel?: string;
   status: 'booked' | 'checked_in';
   paymentStatus: PaymentStatus;
@@ -309,6 +324,8 @@ export interface PublicPaymentQr {
 export interface PublicSystemConfig {
   routes: RouteDefinition[];
   buses: Array<{
+    poName?:string;
+    vehicleCode?:string;
     id: string;
     name: string;
     codeNumber: string;
@@ -470,6 +487,7 @@ export interface AuthMeResponse {
   emailVerified: boolean;
   roles: {
     isAdmin: boolean;
+    isSecondaryAdmin?: boolean;
     isBoss: boolean;
     isConductor: boolean;
   };

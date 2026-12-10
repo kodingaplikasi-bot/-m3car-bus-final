@@ -48,13 +48,17 @@ interface PaymentGateModalProps {
 
 export default function PaymentGateModal({
   order,
-  activePaymentQr,
+  activePaymentQr: legacyPaymentQr,
   paymentGateway,
   onClose,
   onPaymentVerified,
   onOrderInvalidated,
 }: PaymentGateModalProps) {
   const [liveOrder, setLiveOrder] = useState<BookingRecord | null>(order);
+  const destination = liveOrder?.secondaryPayment;
+  const activePaymentQr = destination
+    ? (destination.qrPayload ? { id: 'secondary', label: 'QRIS Admin Kedua', qrPayload: destination.qrPayload } : null)
+    : legacyPaymentQr;
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [secondsLeft, setSecondsLeft] = useState<number | null>(null);
 
@@ -475,8 +479,8 @@ export default function PaymentGateModal({
 
           {isPending && (
             <>
-              {/* Midtrans Gateway Checkout (Sandbox / Production) */}
-              <div className="rounded-xl border border-white/10 bg-slate-900/90 p-3.5 space-y-2.5">
+              {/* Existing gateway only for legacy orders; direct-payment orders never use the global merchant. */}
+              {!destination && <div className="rounded-xl border border-white/10 bg-slate-900/90 p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-white">
                     <CreditCard className="h-4 w-4 text-orange-400" />
@@ -533,7 +537,12 @@ export default function PaymentGateModal({
                     Gateway otomatis Midtrans belum diaktifkan di Secrets server. Silakan selesaikan pembayaran melalui QRIS resmi di bawah lalu unggah bukti bayar untuk verifikasi server / Admin.
                   </p>
                 )}
-              </div>
+              </div>}
+              {destination && <div className="rounded-xl border border-white/10 bg-slate-900/80 p-3 text-xs space-y-2">
+                <p className="font-bold text-white">Bayar langsung ke Admin Kedua</p>
+                {destination.accountNumber && <><p>Bank: {destination.bankName}</p><p>No. rekening: <strong>{destination.accountNumber}</strong></p><p>Atas nama: {destination.accountHolder}</p></>}
+                <p>Jumlah: <strong>{formatRupiah(liveOrder.totalPrice)}</strong>. Cocokkan nama penerima pada aplikasi bank sebelum transfer. Unggah bukti; tiket terbit setelah dana terverifikasi.</p>
+              </div>}
 
               {/* Official Payment QR */}
               {activePaymentQr && qrDataUrl && (
