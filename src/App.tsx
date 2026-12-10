@@ -22,6 +22,7 @@ import type {
 } from './types/bus.ts';
 import AdminAuthGate from './components/AdminAuthGate.tsx';
 import AdminDashboard from './components/AdminDashboard.tsx';
+import AdminAccessPanel from './components/AdminAccessPanel.tsx';
 import BosAuthGate from './components/BosAuthGate.tsx';
 import BosDashboard from './components/BosDashboard.tsx';
 import ConductorAuthGate from './components/ConductorAuthGate.tsx';
@@ -573,8 +574,10 @@ export default function App() {
           </BosAuthGate>
         ) : (
           <AdminAuthGate>
-            {({ token, adminEmail, onLogout }) => (
-              <AdminDashboard
+            {({ token, adminEmail, primary, onLogout }) => (
+              <div className="flex flex-1 flex-col min-h-0 overflow-auto">
+              <AdminAccessPanel token={token} primary={primary} onLogout={onLogout} />
+              {primary && <AdminDashboard
                 token={token}
                 adminEmail={adminEmail}
                 onLogout={onLogout}
@@ -585,7 +588,8 @@ export default function App() {
                 onOpenTicket={(b) => {
                   if (isSettledBooking(b)) setActiveTicket(b);
                 }}
-              />
+              />}
+              </div>
             )}
           </AdminAuthGate>
         )}
