@@ -215,7 +215,7 @@ function sanitizePublicBooking(b: BookingRecord): BookingRecord {
     : undefined;
   return {
     ...b,
-    bookingCode: settled ? b.bookingCode : null,
+    bookingCode: settled || b.doorPayment ? b.bookingCode : null,
     qrToken: settled ? b.qrToken : null,
     paymentProof: sanitizedProof,
   };
@@ -615,7 +615,7 @@ function buildConductorManifest(
         b.routeId === route.id &&
         b.date === date &&
         b.departureTime === departureTime &&
-        isBookingPaymentSettled(b),
+        (isBookingPaymentSettled(b) || (b.doorPayment && b.paymentStatus==='pending' && isSeatOccupiedByBooking(b))),
     )
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
@@ -672,7 +672,7 @@ function buildConductorManifest(
     }
   }
 
-  const revenue = tripBookings.reduce((sum, b) => sum + b.totalPrice, 0);
+  const revenue = tripBookings.filter(isBookingPaymentSettled).reduce((sum, b) => sum + b.totalPrice, 0);
 
   return {
     routeId: route.id,
@@ -1247,7 +1247,7 @@ export async function handleApiRequest(
 
       const result = await store.withLock<LockOutcome>(async () => {
         const data = await store.readState();
-        await sweepExpiredPendingHolds(store, data);
+        if(await sweepExpiredPendingHolds(store, data)) await saveWithSync(store,data,{eventType:'booking_cancelled'});
 
         if (data.generalSettings.requireWhatsappValidation && !isValidWhatsapp(whatsappRaw)) {
           return {
@@ -1299,10 +1299,7 @@ export async function handleApiRequest(
         if (!bus || !bus.active) return { ok: false, statusCode: 400, error: 'Armada tidak aktif.' };
         const receiver = (bus.ownerBossEmail || '').trim().toLowerCase();
         const receiverRole = receiver ? await store.getSecondaryAdmin(receiver) : null;
-        const destination = receiverRole?.active && receiverRole.regionSlot ? await store.getSecondaryPayment(receiver) : null;
-        if (!destination || (!destination.qrPayload && !destination.accountNumber)) {
-          return { ok: false, statusCode: 503, error: 'Rekening / QRIS Admin Kedua untuk bus ini belum tersedia. Jangan melakukan pembayaran.' };
-        }
+        if(!receiverRole?.active||!receiverRole.regionSlot)return {ok:false,statusCode:403,error:'Daerah belum aktif.'};
         if (availableTokens(await store.getRegionQuota(receiver)) < 1) return { ok: false, statusCode: 409, error: 'Token daerah habis. Hubungi Admin Utama untuk isi ulang.' };
         if (source === 'kondektur') {
           if (
@@ -1344,6 +1341,14 @@ export async function handleApiRequest(
           };
         }
 
+        const wa=normalizeWhatsapp(whatsappRaw);
+        if(!wa || !isValidWhatsapp(whatsappRaw))return {ok:false,statusCode:400,error:'Nomor WhatsApp wajib valid.'};
+        const activeUnpaid=data.bookings.filter(b=>!b.archived&&b.paymentStatus==='pending'&&isSeatOccupiedByBooking(b)&&normalizeWhatsapp(b.whatsapp)===wa).reduce((n,b)=>n+b.seatNumbers.length,0);
+        if(activeUnpaid+uniqueSeats.length>2)return {ok:false,statusCode:409,error:'Maksimal 2 kursi aktif belum bayar per nomor WhatsApp.'};
+        if(availableTokens(await store.getRegionQuota(receiver))<uniqueSeats.length)return {ok:false,statusCode:409,error:'Token daerah tidak cukup untuk jumlah kursi.'};
+        const departureMs=Date.parse(date+'T'+departureTime+':00+07:00');
+        const cutoffMs=departureMs-(source==='penumpang'?15:0)*60000;
+        if(!Number.isFinite(cutoffMs)||Date.now()>=cutoffMs)return {ok:false,statusCode:409,error:source==='penumpang'?'Booking online sudah ditutup 15 menit sebelum berangkat. Silakan pesan langsung kepada kenek.':'Bus sudah memasuki waktu keberangkatan.'};
         const blockedMap = getBlockedSeatsMap(data, route.id, date, departureTime);
         const blockedHit = uniqueSeats.filter((s) => blockedMap.has(s));
         if (blockedHit.length > 0) {
@@ -1398,7 +1403,10 @@ export async function handleApiRequest(
         const commissionAmount = uniqueSeats.length * fare.commissionPerSeat;
         const netBusRevenue = totalPrice - commissionAmount;
         const now = new Date();
-        const holdExpiresAt = new Date(now.getTime() + PAYMENT_HOLD_MINUTES * 60_000).toISOString();
+        const holdExpiresAt = new Date(cutoffMs).toISOString();
+        const prefix=(bus.vehicleCode||bus.id).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,32)||'BUS';
+        const usedCodes=new Set(data.bookings.map(b=>b.bookingCode));
+        let reservationCode=''; do {reservationCode='M3C-'+prefix+'-'+randomHex(5).toUpperCase();}while(usedCodes.has(reservationCode));
 
         // Acquire atomic seat lock across all Cloudflare workers / isolates
         const lockRes = await store.acquireSeatLocks({
@@ -1423,8 +1431,9 @@ export async function handleApiRequest(
         const booking: BookingRecord = {
           id: orderId,
           txId,
-          bookingCode: null,
+          bookingCode: reservationCode,
           qrToken: null,
+          doorPayment:true,
           passengerName,
           whatsapp,
           routeId: route.id,
@@ -1449,10 +1458,9 @@ export async function handleApiRequest(
           commissionAmount,
           netBusRevenue,
           totalPrice,
-          secondaryPayment: { ...destination },
           secondaryPaymentEmail: receiver,
           regionSlot: receiverRole!.regionSlot,
-          paymentQrLabel: 'Pembayaran Admin Kedua',
+          paymentQrLabel: 'Bayar di pintu bus',
           status: 'booked',
           paymentStatus: 'pending',
           paymentHoldExpiresAt: holdExpiresAt,
@@ -1470,7 +1478,7 @@ export async function handleApiRequest(
             source === 'kondektur' ? booking.conductorEmail || 'Kondektur' : passengerName,
             'transaksi',
             'ORDER_PENDING_DIBUAT',
-            `Order ${orderId} (${txId}) dibuat berstatus PENDING. Kode booking belum terbit menunggu verifikasi pembayaran Rp${totalPrice.toLocaleString('id-ID')}.`,
+            `Order ${orderId} (${txId}) dibuat berstatus PENDING. Kode booking diterbitkan; bayar di pintu bus Rp${totalPrice.toLocaleString('id-ID')}.`,
           );
           await saveWithSync(store, data, {
             eventType: 'booking_created',
@@ -1540,7 +1548,7 @@ export async function handleApiRequest(
       if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
 
       const order = preCheck.order;
-      if (order.secondaryPayment) return jsonResponse({ error: 'Gunakan rekening / QRIS Admin Kedua yang tertera pada pesanan.' }, 409);
+      if (order.doorPayment || order.secondaryPayment) return jsonResponse({ error: 'Pembayaran online tidak tersedia untuk pesanan ini.' }, 409);
       const snapScriptUrl = `${getMidtransSnapBaseUrl(env)}/snap/snap.js`;
       const clientKey = getMidtransClientKey(env) || null;
       const mode: 'sandbox' | 'production' = isMidtransProduction(env) ? 'production' : 'sandbox';
@@ -1675,7 +1683,7 @@ export async function handleApiRequest(
       if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
 
       const serverKey = getMidtransServerKey(env);
-      if (serverKey && !preCheck.booking.secondaryPayment && preCheck.booking.paymentStatus === 'pending') {
+      if (serverKey && !preCheck.booking.doorPayment && !preCheck.booking.secondaryPayment && preCheck.booking.paymentStatus === 'pending') {
         try {
           const authHeader = stringToBase64(`${serverKey}:`);
           const gwRes = await fetch(
@@ -2124,7 +2132,7 @@ export async function handleApiRequest(
         const order = data.bookings.find((b) => !b.archived && b.id.toUpperCase() === orderId);
         if (!order) return { ok: false, status: 404, error: 'Order tidak ditemukan.' };
 
-        if (order.secondaryPayment) return { ok: false, status: 409, error: 'Pembayaran langsung Admin Kedua memerlukan verifikasi mutasi rekening; gateway umum tidak boleh menyelesaikan pesanan ini.' };
+        if (order.doorPayment || order.secondaryPayment) return { ok: false, status: 409, error: 'Pembayaran online tidak tersedia untuk pesanan ini.' };
         if (grossAmountNum !== order.totalPrice) {
           return {
             ok: false,
@@ -2197,6 +2205,7 @@ export async function handleApiRequest(
       return jsonResponse({ ok: true, booking: outcome.booking });
     }
 
+    // Booking-only flow: no payment gateway or proof uploads for door reservations.
     // 5. Kondektur Endpoints
     if (method === 'GET' && path === '/api/conductor/manifest') {
       const auth = await requireConductor(request, store, env, options);
@@ -2272,6 +2281,25 @@ export async function handleApiRequest(
               b.txId.toUpperCase() === targetCode),
         );
         if (!candidate) return { ok: false, status: 404, error: `Tiket ${targetCode} tidak ditemukan.` };
+        const liveBus=data.buses.find(b=>b.id===candidate.busId);
+        if(!liveBus||!liveBus.active||(!auth.caller.isAdmin&&(liveBus.conductorEmail||'').toLowerCase()!==auth.caller.emailLower))return {ok:false,status:403,error:'Tiket bukan armada yang ditugaskan.'};
+        if(candidate.status==='checked_in')return {ok:false,status:409,error:'Kode booking sudah digunakan.'};
+        if(candidate.doorPayment&&candidate.paymentStatus==='pending'){
+          if(!candidate.bookingCode||candidate.bookingCode.toUpperCase()!==targetCode)return {ok:false,status:400,error:'Masukkan kode booking resmi.'};
+          if(Date.now()>=Date.parse(candidate.paymentHoldExpiresAt||''))return {ok:false,status:409,error:'Booking hangus; pesan ulang kursi jika tersedia.'};
+          const method=body.paymentMethod;
+          if(method!=='CASH'&&method!=='TRANSFER')return {ok:false,status:400,error:'Pilih SUDAH BAYAR - CASH atau TRANSFER setelah dana diterima.'};
+          if(!auth.caller.isAdmin && (candidate.secondaryPaymentEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Daerah kendaraan berubah. Hubungi Admin Utama.'};
+          const q=await store.getRegionQuota(candidate.secondaryPaymentEmail||'');
+          if(q.remaining<candidate.seatNumbers.length||Number(q.holds[candidate.id])!==candidate.seatNumbers.length)return {ok:false,status:409,error:'Token tidak cukup. Hubungi Admin Utama.'};
+          await settleOrderAsPaid(data,candidate,auth.caller.email);
+          candidate.paymentMethod=method;candidate.paymentConductorName=liveBus.conductorName||auth.caller.email;
+          candidate.status='checked_in';candidate.checkedInAt=new Date().toISOString();
+          appendAudit(data,auth.caller.email,'transaksi','BAYAR_DI_PINTU',`Kode ${candidate.bookingCode}; Kenek ${candidate.paymentConductorName}; ${method}; ${candidate.checkedInAt}; ${candidate.seatNumbers.length} kursi.`);
+          await store.markSeatLocksPaid({routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime,seatNumbers:candidate.seatNumbers,orderId:candidate.id});
+          await saveWithSync(store,data,{eventType:'payment_updated',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime});
+          return {ok:true,booking:candidate};
+        }
         if (!isBookingPaymentSettled(candidate)) {
           return {
             ok: false,
@@ -2314,110 +2342,7 @@ export async function handleApiRequest(
       return jsonResponse({ booking: outcome.booking });
     }
 
-    const condDelMatch = /^\/api\/conductor\/bookings\/([^/]+)$/.exec(path);
-    if (method === 'DELETE' && condDelMatch) {
-      const auth = await requireConductor(request, store, env, options);
-      if (!auth.ok) return auth.response;
-
-      const id = decodeURIComponent(condDelMatch[1]).trim().toUpperCase();
-      const seatParam = url.searchParams.get('seat') ? Number(url.searchParams.get('seat')) : null;
-
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true }
-      >(async () => {
-        const data = await store.readState();
-        const target = data.bookings.find(
-          (b) =>
-            !b.archived &&
-            isBookingPaymentSettled(b) &&
-            (b.id.toUpperCase() === id || (b.bookingCode && b.bookingCode.toUpperCase() === id)),
-        );
-        if (!target) return { ok: false, status: 404, error: 'Data pemesanan PAID tidak ditemukan.' };
-        if (
-          !auth.caller.isAdmin &&
-          target.busId &&
-          !auth.assignedBusIds.includes(target.busId)
-        ) {
-          return {
-            ok: false,
-            status: 403,
-            error: 'Akses ditolak. Anda tidak berwenang membatalkan tiket armada bus lain.',
-          };
-        }
-
-        if (seatParam && Number.isInteger(seatParam) && target.seatNumbers.length > 1) {
-          target.seatNumbers = target.seatNumbers.filter((s) => s !== seatParam);
-          target.totalPrice = target.seatNumbers.length * target.pricePerSeat;
-          target.commissionAmount = Math.round(
-            (target.commissionAmount ?? 0) *
-              (target.seatNumbers.length / (target.seatNumbers.length + 1)),
-          );
-          target.netBusRevenue = target.totalPrice - (target.commissionAmount ?? 0);
-          target.qrToken = await generateQrToken({
-            id: target.bookingCode || target.id,
-            routeId: target.routeId,
-            route: target.route,
-            date: target.date,
-            departureTime: target.departureTime,
-            seatNumbers: target.seatNumbers,
-            passengerName: target.passengerName,
-          });
-          await store.releaseSeatLocks({
-            routeId: target.routeId,
-            date: target.date,
-            departureTime: target.departureTime,
-            seatNumbers: [seatParam],
-            orderId: target.id,
-          });
-        } else {
-          target.archived = true;
-          target.recoveryHistory = target.recoveryHistory || [];
-          target.recoveryHistory.push({
-            id: `REC-${randomHex(3).toUpperCase()}`,
-            recoveredAt: new Date().toISOString(),
-            actor: auth.caller.email,
-            actionType: 'restore',
-            reason: 'Dibatalkan oleh kondektur (arsip otomatis non-permanen)',
-            changesSummary: 'Tiket dilepas dari kursi dan dipindahkan ke arsip transaksi.',
-            previousSnapshot: {
-              passengerName: target.passengerName,
-              whatsapp: target.whatsapp,
-              totalPrice: target.totalPrice,
-              commissionAmount: target.commissionAmount ?? 0,
-              netBusRevenue: target.netBusRevenue ?? target.totalPrice,
-              status: target.status,
-              paymentStatus: target.paymentStatus,
-              archived: false,
-            },
-          });
-          await store.releaseSeatLocks({
-            routeId: target.routeId,
-            date: target.date,
-            departureTime: target.departureTime,
-            seatNumbers: target.seatNumbers,
-            orderId: target.id,
-          });
-        }
-
-        appendAudit(
-          data,
-          auth.caller.email,
-          'transaksi',
-          'LEPAS_KURSI_KONDEKTUR',
-          `Kondektur melepas ${seatParam ? `kursi ${seatParam}` : 'tiket'} ${target.id} (bukti tetap tersimpan di arsip).`,
-        );
-        await saveWithSync(store, data, {
-          eventType: 'booking_cancelled',
-          routeId: target.routeId,
-          date: target.date,
-          departureTime: target.departureTime,
-        });
-        return { ok: true };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse({ ok: true });
-    }
+    if(method==='DELETE' && /^\/api\/conductor\/bookings\/[^/]+$/.test(path))return jsonResponse({error:'Koreksi/pembatalan hanya oleh Admin Utama.'},403);
 
     // 6. BOS.M3CAR.ID Endpoints (Per-Bus Wallet, Verified Topups, Deductions, Schedules, Drivers)
     if (method === 'GET' && path === '/api/bos/overview') {
