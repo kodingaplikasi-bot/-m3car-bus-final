@@ -50,7 +50,7 @@ export async function onRequest(context: CloudflareEventContext): Promise<Respon
   const url = new URL(request.url);
   if (url.pathname.replace(/\/+$/, '') === '/api/health') {
     const hasFirebaseSecrets = Boolean(
-      (env.FIREBASE_CLIENT_EMAIL || '').trim() && (env.FIREBASE_PRIVATE_KEY || '').trim(),
+      getFirebaseProjectId(env) && (env.FIREBASE_CLIENT_EMAIL || '').trim() && (env.FIREBASE_PRIVATE_KEY || '').trim(),
     );
     return new Response(
       JSON.stringify({
