@@ -1,6 +1,7 @@
 name = "m3car-bus-final"
 compatibility_date = "2026-04-01"
 main = "./src/worker.ts"
+keep_vars = true
 
 [assets]
 directory = "./dist"
