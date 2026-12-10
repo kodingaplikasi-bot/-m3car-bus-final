@@ -470,6 +470,7 @@ export interface AuthMeResponse {
   emailVerified: boolean;
   roles: {
     isAdmin: boolean;
+    isSecondaryAdmin?: boolean;
     isBoss: boolean;
     isConductor: boolean;
   };
