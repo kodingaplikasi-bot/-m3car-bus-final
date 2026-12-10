@@ -60,3 +60,55 @@ assert.equal((await call('/api/admin/access/income', secondary)).status, 403);
 assert.equal((await call('/api/admin/access', secondary)).status, 403);
 assert.equal((await (await call('/api/auth/me', secondary)).json()).roles.isSecondaryAdmin, false);
 console.log('PASS: delegated admin, assignment, revocation, and finance isolation');
+
+ // End-to-end checkout uses only the registered receiver's own bank/QRIS,
+ // preserves the order snapshot and the existing paid-ticket commission logic.
+const checkoutStore = new MemoryStore();
+const checkout = (path: string, method: string, email?: string, body?: object) =>
+  handleApiRequest(new Request('https://bus.test'+path,{method,headers:{...(email?{Authorization:'Bearer '+email}:{}),'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}),checkoutStore,{},options);
+const checkoutState = await checkoutStore.readState();
+const route = checkoutState.routes.find(r=>r.active)!;
+const bus = checkoutState.buses.find(b=>b.id===route.busId)!;
+bus.active = true;
+bus.ownerBossEmail = secondary;
+bus.conductorEmail = conductor;
+if(bus.ownerBossId) { const owner = checkoutState.bosses.find(b=>b.id===bus.ownerBossId); if(owner) owner.ownerEmail=secondary; }
+route.basePrice = 100000;
+route.segmentPrices = [];
+checkoutState.pricing.m3carCommissionType='percent';
+checkoutState.pricing.m3carCommissionValue=10;
+checkoutState.pricing.extraFeeAmount=0;
+checkoutState.generalSettings.bookingEnabled=true;
+await checkoutStore.saveState(checkoutState);
+const bookingBody = {passengerName:'Uji Customer',whatsapp:'081234567890',routeId:route.id,date:'2027-01-20',departureTime:route.schedules.find(s=>s.active)!.time,seatNumbers:[1],source:'penumpang'};
+assert.equal((await checkout('/api/bookings','POST',undefined,bookingBody)).status,503);
+assert.equal((await checkout('/api/admin/access/secondary','PUT',CENTRAL_ADMIN_EMAIL,{email:secondary,active:true})).status,200);
+assert.equal((await checkout('/api/admin/access/payment','PUT',secondary,destination)).status,200);
+const bookingRes = await checkout('/api/bookings','POST',undefined,bookingBody);
+const bookingJson = await bookingRes.json();
+assert.equal(bookingRes.status,201,JSON.stringify(bookingJson));
+const order=bookingJson.booking;
+assert.equal(order.bookingCode,null);
+assert.equal(order.totalPrice,100000);
+assert.equal(order.commissionAmount,10000);
+assert.equal(order.netBusRevenue,90000);
+assert.deepEqual(order.secondaryPayment,destination);
+assert.equal(order.secondaryPaymentEmail,secondary);
+assert.equal((await checkout('/api/admin/access/payment','PUT',CENTRAL_ADMIN_EMAIL,{...destination,accountNumber:'9999999999'})).status,403);
+assert.equal((await checkout('/api/admin/access/payment','PUT',secondary,{...destination,accountNumber:'2222222222'})).status,200);
+const old = await (await checkout('/api/payments/'+order.id+'/status','GET')).json();
+assert.deepEqual(old.booking.secondaryPayment,destination);
+const verify='/api/admin/transactions/'+order.id+'/verify-payment';
+assert.equal((await checkout(verify,'POST',secondary,{decision:'paid'})).status,403);
+assert.equal((await checkout(verify,'POST',CENTRAL_ADMIN_EMAIL,{decision:'paid',note:'Test simulated bank verification'})).status,200);
+const paid = (await (await checkout('/api/payments/'+order.id+'/status','GET')).json()).booking;
+assert.equal(paid.paymentStatus,'paid');
+assert.ok(paid.bookingCode);
+const visible=await (await checkout('/api/admin/access/income','GET',secondary)).json();
+assert.deepEqual(visible.totals,{gross:100000,commission:10000,net:90000});
+assert.equal(visible.rows[0].code,paid.bookingCode);
+assert.equal((await checkout(verify,'POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,200);
+const ledgers=(await checkoutStore.readState()).walletTransactions.filter(x=>x.referenceId===order.id);
+assert.equal(ledgers.filter(x=>x.type==='ticket_credit').length,1);
+assert.equal(ledgers.filter(x=>x.type==='commission_deduction').length,1);
+console.log('PASS: direct receiver, immutable checkout destination, paid ticket, exact commission and no double credit');
