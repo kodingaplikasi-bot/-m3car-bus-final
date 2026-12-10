@@ -5,7 +5,7 @@ import { signInWithGoogle, signOutFirebase, subscribeAuth } from '../firebase.ts
 import type { AuthMeResponse } from '../types/bus.ts';
 
 interface BosAuthGateProps {
-  children: (props: { token: string; email: string; secondary?:boolean; onLogout: () => void }) => React.ReactNode;
+  children: (props: { token: string; email: string; onLogout: () => void }) => React.ReactNode;
 }
 
 export default function BosAuthGate({ children }: BosAuthGateProps) {
@@ -87,8 +87,8 @@ export default function BosAuthGate({ children }: BosAuthGateProps) {
     );
   }
 
-  if (token && authMe?.authenticated && (authMe.roles.isBoss || authMe.roles.isSecondaryAdmin) && authMe.email) {
-    return <>{children({ token, email: authMe.email, secondary:authMe.roles.isSecondaryAdmin, onLogout: handleLogout })}</>;
+  if (token && authMe?.authenticated && authMe.roles.isBoss && authMe.email) {
+    return <>{children({ token, email: authMe.email, onLogout: handleLogout })}</>;
   }
 
   return (
