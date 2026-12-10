@@ -357,7 +357,7 @@ export default function ConductorDashboard({
         >
           <div className="flex items-center justify-between">
             <label htmlFor="cond-qr" className="text-xs font-medium text-slate-300">
-              Verifikasi Tiket / Scan QR Penumpang
+              Masukkan kode booking / scan tiket lunas
             </label>
             <button
               type="button"
@@ -386,6 +386,7 @@ export default function ConductorDashboard({
               <span>Check-In</span>
             </button>
           </div>
+          <div className="grid grid-cols-2 gap-2">{(['CASH','TRANSFER'] as const).map(m=><button key={m} type="button" disabled={busyAction||!qrInput.trim()} onClick={()=>void handleCheckIn(qrInput,m)} className="rounded-xl bg-emerald-600 px-2 py-2 text-xs font-bold">SUDAH BAYAR - {m}</button>)}</div>
         </form>
       </div>
 
@@ -815,7 +816,7 @@ export default function ConductorDashboard({
         onDecoded={(payload) => {
           setScannerOpen(false);
           setQrInput(payload);
-          void handleCheckIn(payload);
+          setQrInput(payload);
         }}
       />
     </div>
