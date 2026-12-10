@@ -87,25 +87,27 @@ export interface SecondaryAdmin {
   updatedAt: string;
 }
 
-export interface RegionQuota { remaining: number; used: number; holds: Record<string, boolean> }
+export interface RegionQuota { remaining: number; used: number; holds: Record<string, boolean | number> }
 export class RegionQuotaError extends Error {}
 function blankQuota(): RegionQuota { return { remaining: 0, used: 0, holds: {} }; }
 function quotaFrom(raw?: Record<string, unknown> | null): RegionQuota {
   const remaining = Number(raw?.remaining ?? 0), used = Number(raw?.used ?? 0);
   if (!Number.isSafeInteger(remaining) || remaining < 0 || !Number.isSafeInteger(used) || used < 0) throw new RegionQuotaError('Data token tidak valid.');
-  const holds = raw?.holds && typeof raw.holds === 'object' ? raw.holds as Record<string, boolean> : {};
+  const holds = raw?.holds && typeof raw.holds === 'object' ? raw.holds as Record<string, boolean | number> : {};
   return { remaining, used, holds: { ...holds } };
 }
-export function availableTokens(q: RegionQuota) { return Math.max(0, q.remaining - Object.keys(q.holds).length); }
+export function availableTokens(q: RegionQuota) { return Math.max(0, q.remaining - Object.values(q.holds).reduce<number>((sum,n)=>sum+(typeof n==='number'?n:n?1:0),0)); }
 function applyQuotaChanges(q: RegionQuota, before: BookingRecord | undefined, after: BookingRecord) {
   if (after.tokenConsumed === true && before?.tokenConsumed === true) return;
   const paid = after.paymentStatus === 'paid' || after.paymentStatus === 'recovered';
   if (!before && after.paymentStatus === 'pending') {
-    if (availableTokens(q) < 1 || Object.keys(q.holds).length >= 500) throw new RegionQuotaError('Token booking daerah habis / sedang dipesan.');
-    q.holds[after.id] = true;
+    const required=after.doorPayment?after.seatNumbers.length:1;
+    if (availableTokens(q) < required || Object.keys(q.holds).length >= 500) throw new RegionQuotaError('Token booking daerah habis / sedang dipesan.');
+    q.holds[after.id] = required;
   } else if (paid && before?.tokenConsumed !== true) {
-    if (!q.holds[after.id] || q.remaining < 1) throw new RegionQuotaError('Reservasi token tidak tersedia. Hubungi Admin Utama.');
-    delete q.holds[after.id]; q.remaining--; q.used++; after.tokenConsumed = true;
+    const required=after.doorPayment?after.seatNumbers.length:1;
+    if (Number(q.holds[after.id]) !== required || q.remaining < required) throw new RegionQuotaError('Reservasi token tidak tersedia. Hubungi Admin Utama.');
+    delete q.holds[after.id]; q.remaining-=required; q.used+=required; after.tokenConsumed = true; after.tokenSeatsConsumed=required;
   } else if (after.paymentStatus === 'cancelled' || after.paymentStatus === 'failed') {
     delete q.holds[after.id];
   }
@@ -159,10 +161,10 @@ export function expirePendingBookings(store: StoreData, nowMs = Date.now()): boo
       const exp = new Date(b.paymentHoldExpiresAt).getTime();
       if (Number.isFinite(exp) && exp <= nowMs) {
         b.paymentStatus = 'cancelled';
-        b.bookingCode = null;
+        if(!b.doorPayment)b.bookingCode = null;
         b.qrToken = null;
         b.status = 'booked';
-        b.paymentFailureReason = 'Batas waktu pembayaran berakhir otomatis (kadaluarsa).';
+        b.paymentFailureReason = b.doorPayment?'Booking hangus: batas kedatangan/pembayaran terlewati.':'Batas waktu pembayaran berakhir otomatis (kadaluarsa).';
         changed = true;
       }
     }
@@ -192,7 +194,7 @@ export function normalizeBookingRecord(
   const paymentStatus = raw.paymentStatus || 'pending';
   const settled = paymentStatus === 'paid' || paymentStatus === 'recovered';
   const legacyCode = raw.id && raw.id.startsWith('M3C-') ? raw.id : null;
-  const bookingCode = settled ? raw.bookingCode || legacyCode : null;
+  const bookingCode = settled || raw.doorPayment ? raw.bookingCode || legacyCode : null;
   const qrToken = settled ? raw.qrToken || null : null;
 
   return {
