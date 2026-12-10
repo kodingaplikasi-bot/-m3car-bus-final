@@ -244,6 +244,13 @@ export interface PublicSeatState {
   status: SeatAvailabilityStatus;
 }
 
+export interface SecondaryPaymentDestination {
+  bankName: string;
+  accountNumber: string;
+  accountHolder: string;
+  qrPayload: string;
+}
+
 export interface BookingRecord {
   id: string; // Order ID (ORD-...) for new orders or legacy M3C-... ID
   txId: string;
@@ -272,6 +279,8 @@ export interface BookingRecord {
   netBusRevenue?: number;
   totalPrice: number;
   paymentQrId?: string;
+  secondaryPayment?: SecondaryPaymentDestination;
+  secondaryPaymentEmail?: string;
   paymentQrLabel?: string;
   status: 'booked' | 'checked_in';
   paymentStatus: PaymentStatus;
