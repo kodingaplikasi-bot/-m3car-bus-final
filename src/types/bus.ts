@@ -47,6 +47,16 @@ export interface RouteDirectionConfig {
 }
 
 export interface BusUnit {
+  poName?: string;
+  vehicleCode?: string;
+  plateNumber?: string;
+  busType?: string;
+  busColor?: string;
+  routeOrigin?: string;
+  routeDestination?: string;
+  fare?: number;
+  frontPhoto?: string;
+  rearPhoto?: string;
   id: string;
   name: string;
   codeNumber: string;
@@ -268,6 +278,12 @@ export interface BookingRecord {
   busId?: string;
   busName?: string;
   busCodeNumber?: string;
+  busPoName?: string;
+  busVehicleCode?: string;
+  busPlateNumber?: string;
+  busType?: string;
+  busColor?: string;
+  busConductorName?: string;
   ownerBossEmail?: string;
   conductorEmail?: string;
   date: string;
@@ -320,6 +336,13 @@ export interface PublicPaymentQr {
 export interface PublicSystemConfig {
   routes: RouteDefinition[];
   buses: Array<{
+    poName?: string;
+    vehicleCode?: string;
+    plateNumber?: string;
+    busType?: string;
+    busColor?: string;
+    frontPhoto?: string;
+    rearPhoto?: string;
     id: string;
     name: string;
     codeNumber: string;
