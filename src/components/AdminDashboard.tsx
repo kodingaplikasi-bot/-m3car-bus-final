@@ -1419,6 +1419,8 @@ function BusUnitCard({
         </div>
       </div>
 
+      <div className="space-y-2"><p className="text-xs text-slate-300">Jam keberangkatan (WIB)</p>{draft.schedules.map((s,i)=><div key={i} className="flex gap-2 items-center"><input type="time" value={s.time} className="bg-slate-900 text-white rounded p-2" onChange={e=>setDraft(old=>({...old,schedules:old.schedules.map((v,j)=>j===i?{...v,time:e.target.value,label:e.target.value+' WIB'}:v)}))}/><label className="text-xs"><input type="checkbox" checked={s.active} onChange={e=>setDraft(old=>({...old,schedules:old.schedules.map((v,j)=>j===i?{...v,active:e.target.checked}:v)}))}/> Aktif</label></div>)}</div>
+
       {/* Per-Bus Wallet Adjustment Control */}
       <div className="border-t border-white/10 pt-3 flex flex-wrap items-end gap-2">
         <div className="w-full sm:w-32">
