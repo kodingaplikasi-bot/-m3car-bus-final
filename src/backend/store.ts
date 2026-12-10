@@ -78,13 +78,40 @@ export interface SeatLockReleaseParams {
 
 export interface SecondaryAdmin {
   email: string;
-  allBusIncome?: boolean;
+  regionSlot?: number;
+  regionName?: string;
   active: boolean;
   updatedBy: string;
   updatedAt: string;
 }
 
+export interface RegionQuota { remaining: number; used: number; holds: Record<string, boolean> }
+export class RegionQuotaError extends Error {}
+function blankQuota(): RegionQuota { return { remaining: 0, used: 0, holds: {} }; }
+function quotaFrom(raw?: Record<string, unknown> | null): RegionQuota {
+  const remaining = Number(raw?.remaining ?? 0), used = Number(raw?.used ?? 0);
+  if (!Number.isSafeInteger(remaining) || remaining < 0 || !Number.isSafeInteger(used) || used < 0) throw new RegionQuotaError('Data token tidak valid.');
+  const holds = raw?.holds && typeof raw.holds === 'object' ? raw.holds as Record<string, boolean> : {};
+  return { remaining, used, holds: { ...holds } };
+}
+export function availableTokens(q: RegionQuota) { return Math.max(0, q.remaining - Object.keys(q.holds).length); }
+function applyQuotaChanges(q: RegionQuota, before: BookingRecord | undefined, after: BookingRecord) {
+  if (after.tokenConsumed === true && before?.tokenConsumed === true) return;
+  const paid = after.paymentStatus === 'paid' || after.paymentStatus === 'recovered';
+  if (!before && after.paymentStatus === 'pending') {
+    if (availableTokens(q) < 1 || Object.keys(q.holds).length >= 500) throw new RegionQuotaError('Token booking daerah habis / sedang dipesan.');
+    q.holds[after.id] = true;
+  } else if (paid && before?.tokenConsumed !== true) {
+    if (!q.holds[after.id] || q.remaining < 1) throw new RegionQuotaError('Reservasi token tidak tersedia. Hubungi Admin Utama.');
+    delete q.holds[after.id]; q.remaining--; q.used++; after.tokenConsumed = true;
+  } else if (after.paymentStatus === 'cancelled' || after.paymentStatus === 'failed') {
+    delete q.holds[after.id];
+  }
+}
+
 export interface StoreAdapter {
+  getRegionQuota(email: string): Promise<RegionQuota>;
+  addRegionTokens(email: string, amount: number, requestId: string, actor: string): Promise<void>;
   getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null>;
   getSecondaryPayment(email: string): Promise<SecondaryPaymentDestination | null>;
   setSecondaryPayment(email: string, destination: SecondaryPaymentDestination): Promise<void>;
@@ -362,6 +389,16 @@ export class MemoryStore implements StoreAdapter {
   private seatLocks = new Map<string, MemorySeatLock>();
   private backupPayloads = new Map<string, string>();
   private secondaryAdmins = new Map<string, SecondaryAdmin>();
+  private quotas = new Map<string, RegionQuota>();
+  private tokenRefills = new Set<string>();
+  async getRegionQuota(email: string) { return quotaFrom(this.quotas.get(email) as unknown as Record<string,unknown>); }
+  async addRegionTokens(email: string, amount: number, requestId: string, _actor: string) {
+    const key = email + ':' + requestId;
+    if (this.tokenRefills.has(key)) return;
+    const q = await this.getRegionQuota(email);
+    if (!Number.isSafeInteger(amount) || amount < 1 || q.remaining + amount > 1000000) throw new RegionQuotaError('Jumlah token tidak valid.');
+    q.remaining += amount; this.quotas.set(email,q); this.tokenRefills.add(key);
+  }
   private secondaryPayments = new Map<string, SecondaryPaymentDestination>();
   async getSecondaryPayment(email: string) { return this.secondaryPayments.get(email) ?? null; }
   async setSecondaryPayment(email: string, destination: SecondaryPaymentDestination) { this.secondaryPayments.set(email, { ...destination }); }
@@ -370,7 +407,13 @@ export class MemoryStore implements StoreAdapter {
     return this.secondaryAdmins.get(email) ?? null;
   }
   async listSecondaryAdmins() { return [...this.secondaryAdmins.values()]; }
-  async setSecondaryAdmin(record: SecondaryAdmin) { this.secondaryAdmins.set(record.email, { ...record }); }
+  async setSecondaryAdmin(record: SecondaryAdmin) {
+    if (!Number.isInteger(record.regionSlot) || record.regionSlot! < 1 || record.regionSlot! > 50 || !record.regionName) throw new RegionQuotaError('Daerah wajib diisi (slot 1-50).');
+    const previous = this.secondaryAdmins.get(record.email);
+    if (previous?.regionSlot && previous.regionSlot !== record.regionSlot) throw new RegionQuotaError('Slot daerah tidak boleh dipindahkan.');
+    if ([...this.secondaryAdmins.values()].some(a => a.email !== record.email && (a.regionSlot === record.regionSlot || a.regionName?.toLowerCase() === record.regionName!.toLowerCase()))) throw new RegionQuotaError('Daerah sudah terdaftar.');
+    this.secondaryAdmins.set(record.email, { ...record });
+  }
   async assignConductor(busId: string, email: string, _actor: string) {
     const bus = this.data.buses.find(b => b.id === busId);
     if (!bus) return false;
@@ -394,7 +437,16 @@ export class MemoryStore implements StoreAdapter {
       deletedDocs?: Array<{ collection: string; id: string }>;
     },
   ): Promise<void> {
+    const quotaUpdates = new Map<string, RegionQuota>();
+    for (const b of next.bookings) {
+      if (!b.secondaryPaymentEmail) continue;
+      const old = this.data.bookings.find(x=>x.id===b.id);
+      if (old?.paymentStatus === b.paymentStatus) continue;
+      const q = quotaUpdates.get(b.secondaryPaymentEmail) ?? await this.getRegionQuota(b.secondaryPaymentEmail);
+      applyQuotaChanges(q,old,b); quotaUpdates.set(b.secondaryPaymentEmail,q);
+    }
     this.data = JSON.parse(JSON.stringify(next)) as StoreData;
+    for (const [email,q] of quotaUpdates) this.quotas.set(email,q);
     if (options?.syncMeta) {
       for (const listener of this.syncListeners) {
         try {
@@ -593,6 +645,7 @@ export class FirestoreRestStore implements StoreAdapter {
   private readonly docsBaseUrl: string;
   private lockChain: Promise<void> = Promise.resolve();
   private lastKnownDocs = new Map<string, string>();
+  private bookingBaselines = new WeakMap<StoreData, Map<string, BookingRecord>>();
   private syncVersionCounter = 0;
 
   constructor(env: AppEnv) {
@@ -629,12 +682,41 @@ export class FirestoreRestStore implements StoreAdapter {
     const rows = await this.listCollection('bus_secondary_admins', await this.getToken());
     return rows.filter(d => typeof d.email === 'string' && typeof d.active === 'boolean') as unknown as SecondaryAdmin[];
   }
+  private async readVersioned(collection: string, id: string, token: string): Promise<FsDocument|null> {
+    const res=await fetch(this.docsBaseUrl+'/'+collection+'/'+safeDocId(id),{headers:{Authorization:'Bearer '+token}});
+    if(res.status===404)return null;
+    if(!res.ok)throw new RegionQuotaError('Gagal membaca data daerah.');
+    return await res.json() as FsDocument;
+  }
+  private versionedWrite(collection:string,id:string,fields:Record<string,unknown>,old:FsDocument|null) {
+    return {update:{name:this.docResourceName(collection,id),fields:toFsFields(fields)},currentDocument:old?.updateTime?{updateTime:old.updateTime}:{exists:false}};
+  }
   async setSecondaryAdmin(record: SecondaryAdmin): Promise<void> {
-    const token = await this.getToken();
-    await this.commitWrites([{ update: {
-      name: this.docResourceName('bus_secondary_admins', await sha256Hex(record.email)),
-      fields: toFsFields({ ...record }),
-    } }], token);
+    if (!Number.isInteger(record.regionSlot) || record.regionSlot!<1 || record.regionSlot!>50 || !record.regionName) throw new RegionQuotaError('Daerah wajib diisi (slot 1-50).');
+    const token=await this.getToken(), id=await sha256Hex(record.email);
+    const slot=String(record.regionSlot), nameId=await sha256Hex(record.regionName.toLowerCase());
+    const [old,slotDoc,nameDoc]=await Promise.all([this.readVersioned('bus_secondary_admins',id,token),this.readVersioned('bus_region_slots',slot,token),this.readVersioned('bus_region_names',nameId,token)]);
+    const previous=fromFsFields(old?.fields);
+    if(previous.regionSlot && (previous.regionSlot!==record.regionSlot || previous.regionName!==record.regionName)) throw new RegionQuotaError('Identitas daerah tidak boleh dipindahkan.');
+    if([slotDoc,nameDoc].some(d=>d && fromFsFields(d.fields).email!==record.email))throw new RegionQuotaError('Daerah sudah terdaftar.');
+    await this.commitWrites([
+      this.versionedWrite('bus_secondary_admins',id,{...record},old),
+      this.versionedWrite('bus_region_slots',slot,{email:record.email,regionName:record.regionName},slotDoc),
+      this.versionedWrite('bus_region_names',nameId,{email:record.email,regionSlot:record.regionSlot},nameDoc),
+    ],token);
+  }
+  async getRegionQuota(email:string): Promise<RegionQuota> {
+    const doc=await this.readVersioned('bus_region_tokens',await sha256Hex(email),await this.getToken());
+    return quotaFrom(fromFsFields(doc?.fields));
+  }
+  async addRegionTokens(email:string,amount:number,requestId:string,actor:string):Promise<void> {
+    const token=await this.getToken(), id=await sha256Hex(email), logId=await sha256Hex(email+':'+requestId);
+    const [old,log]=await Promise.all([this.readVersioned('bus_region_tokens',id,token),this.readVersioned('bus_token_refills',logId,token)]);
+    if(log)return;
+    const q=quotaFrom(fromFsFields(old?.fields));
+    if(!Number.isSafeInteger(amount)||amount<1||q.remaining+amount>1000000)throw new RegionQuotaError('Jumlah token tidak valid.');
+    q.remaining+=amount;
+    await this.commitWrites([this.versionedWrite('bus_region_tokens',id,{...q,email},old),this.versionedWrite('bus_token_refills',logId,{email,amount,actor,createdAt:new Date().toISOString()},null)],token);
   }
   async assignConductor(busId: string, email: string, actor: string): Promise<boolean> {
     const token = await this.getToken();
@@ -839,6 +921,7 @@ export class FirestoreRestStore implements StoreAdapter {
       generalSettings: { ...DEFAULT_GENERAL_SETTINGS, ...generalSettings },
     });
 
+    this.bookingBaselines.set(hydrated,new Map(hydrated.bookings.map(b=>[b.id,cleanPlain(b)])));
     return hydrated;
   }
 
@@ -876,6 +959,17 @@ export class FirestoreRestStore implements StoreAdapter {
     const token = await this.getToken();
     const writes: Array<Record<string, unknown>> = [];
     const nextCacheEntries = new Map<string, string>();
+    const baseline=this.bookingBaselines.get(next) ?? new Map<string,BookingRecord>();
+    const quotaUpdates=new Map<string,{id:string,old:FsDocument|null,q:RegionQuota}>();
+    for(const b of next.bookings){
+      if(!b.secondaryPaymentEmail)continue;
+      const old=baseline.get(b.id);
+      if(old?.paymentStatus===b.paymentStatus)continue;
+      let entry=quotaUpdates.get(b.secondaryPaymentEmail);
+      if(!entry){const id=await sha256Hex(b.secondaryPaymentEmail);const doc=await this.readVersioned('bus_region_tokens',id,token);entry={id,old:doc,q:quotaFrom(fromFsFields(doc?.fields))};quotaUpdates.set(b.secondaryPaymentEmail,entry);}
+      applyQuotaChanges(entry.q,old,b);
+    }
+    for(const [email,entry] of quotaUpdates)writes.push(this.versionedWrite('bus_region_tokens',entry.id,{...entry.q,email},entry.old));
 
     this.stageCollectionWrites('routes', next.routes as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
     this.stageCollectionWrites('buses', next.buses as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
@@ -953,7 +1047,9 @@ export class FirestoreRestStore implements StoreAdapter {
       });
     }
 
+    if(quotaUpdates.size && writes.length>400)throw new RegionQuotaError('Transaksi token terlalu besar; operasi dibatalkan tanpa perubahan.');
     await this.commitWrites(writes, token);
+    this.bookingBaselines.set(next,new Map(next.bookings.map(b=>[b.id,cleanPlain(b)])));
     for (const [k, v] of nextCacheEntries.entries()) {
       this.lastKnownDocs.set(k, v);
     }
