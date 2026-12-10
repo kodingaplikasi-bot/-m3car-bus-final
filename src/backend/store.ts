@@ -32,7 +32,7 @@ import {
   getFirebaseDatabaseId,
   getFirebaseProjectId,
 } from './env.ts';
-import { getGoogleAccessToken, randomHex } from './webCrypto.ts';
+import { getGoogleAccessToken, randomHex, sha256Hex } from './webCrypto.ts';
 
 export interface StoreData {
   bookings: BookingRecord[];
@@ -75,7 +75,18 @@ export interface SeatLockReleaseParams {
   orderId?: string;
 }
 
+export interface SecondaryAdmin {
+  email: string;
+  active: boolean;
+  updatedBy: string;
+  updatedAt: string;
+}
+
 export interface StoreAdapter {
+  getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null>;
+  listSecondaryAdmins(): Promise<SecondaryAdmin[]>;
+  setSecondaryAdmin(record: SecondaryAdmin): Promise<void>;
+  assignConductor(busId: string, email: string, actor: string): Promise<boolean>;
   readonly mode: 'firestore' | 'memory';
   readState(): Promise<StoreData>;
   saveState(
@@ -346,6 +357,19 @@ export class MemoryStore implements StoreAdapter {
   private lockChain: Promise<void> = Promise.resolve();
   private seatLocks = new Map<string, MemorySeatLock>();
   private backupPayloads = new Map<string, string>();
+  private secondaryAdmins = new Map<string, SecondaryAdmin>();
+
+  async getSecondaryAdmin(email: string) {
+    return this.secondaryAdmins.get(email) ?? null;
+  }
+  async listSecondaryAdmins() { return [...this.secondaryAdmins.values()]; }
+  async setSecondaryAdmin(record: SecondaryAdmin) { this.secondaryAdmins.set(record.email, { ...record }); }
+  async assignConductor(busId: string, email: string, _actor: string) {
+    const bus = this.data.buses.find(b => b.id === busId);
+    if (!bus) return false;
+    bus.conductorEmail = email;
+    return true;
+  }
   public readonly syncListeners = new Set<(meta: SyncBroadcastMeta) => void>();
 
   constructor(initialData?: StoreData) {
@@ -576,6 +600,35 @@ export class FirestoreRestStore implements StoreAdapter {
     }
     this.dbRootPath = `projects/${this.projectId}/databases/${this.databaseId}`;
     this.docsBaseUrl = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents`;
+  }
+
+  async getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null> {
+    const d = await this.getDoc('bus_secondary_admins', await sha256Hex(email), await this.getToken());
+    return d && d.email === email && typeof d.active === 'boolean' ? d as unknown as SecondaryAdmin : null;
+  }
+  async listSecondaryAdmins(): Promise<SecondaryAdmin[]> {
+    const rows = await this.listCollection('bus_secondary_admins', await this.getToken());
+    return rows.filter(d => typeof d.email === 'string' && typeof d.active === 'boolean') as unknown as SecondaryAdmin[];
+  }
+  async setSecondaryAdmin(record: SecondaryAdmin): Promise<void> {
+    const token = await this.getToken();
+    await this.commitWrites([{ update: {
+      name: this.docResourceName('bus_secondary_admins', await sha256Hex(record.email)),
+      fields: toFsFields({ ...record }),
+    } }], token);
+  }
+  async assignConductor(busId: string, email: string, actor: string): Promise<boolean> {
+    const token = await this.getToken();
+    const existing = await this.getDoc('buses', busId, token);
+    if (!existing) return false;
+    const now = new Date().toISOString();
+    await this.commitWrites([
+      { update: { name: this.docResourceName('buses', busId), fields: toFsFields({ conductorEmail: email }) },
+        updateMask: { fieldPaths: ['conductorEmail'] }, currentDocument: { exists: true } },
+      { update: { name: this.docResourceName('bus_access_audit', randomHex(16)),
+        fields: toFsFields({ busId, email, actor, updatedAt: now }) } },
+    ], token);
+    return true;
   }
 
   private async getToken(): Promise<string> {
