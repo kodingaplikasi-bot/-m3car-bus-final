@@ -25,6 +25,7 @@ import type {
   PricingSettings,
   RouteDefinition,
   SeatBlockRule,
+  SecondaryPaymentDestination,
   WalletTransactionRecord,
 } from '../types/bus.ts';
 import {
@@ -85,8 +86,8 @@ export interface SecondaryAdmin {
 
 export interface StoreAdapter {
   getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null>;
-  listHiddenIncome(email: string): Promise<string[]>;
-  hideIncome(email: string, ids: string[]): Promise<void>;
+  getSecondaryPayment(email: string): Promise<SecondaryPaymentDestination | null>;
+  setSecondaryPayment(email: string, destination: SecondaryPaymentDestination): Promise<void>;
   listSecondaryAdmins(): Promise<SecondaryAdmin[]>;
   setSecondaryAdmin(record: SecondaryAdmin): Promise<void>;
   assignConductor(busId: string, email: string, actor: string): Promise<boolean>;
@@ -361,13 +362,9 @@ export class MemoryStore implements StoreAdapter {
   private seatLocks = new Map<string, MemorySeatLock>();
   private backupPayloads = new Map<string, string>();
   private secondaryAdmins = new Map<string, SecondaryAdmin>();
-  private hiddenIncome = new Map<string, Set<string>>();
-  async listHiddenIncome(email: string) { return [...(this.hiddenIncome.get(email) ?? [])]; }
-  async hideIncome(email: string, ids: string[]) {
-    const hidden = this.hiddenIncome.get(email) ?? new Set<string>();
-    ids.forEach(id => hidden.add(id));
-    this.hiddenIncome.set(email, hidden);
-  }
+  private secondaryPayments = new Map<string, SecondaryPaymentDestination>();
+  async getSecondaryPayment(email: string) { return this.secondaryPayments.get(email) ?? null; }
+  async setSecondaryPayment(email: string, destination: SecondaryPaymentDestination) { this.secondaryPayments.set(email, { ...destination }); }
 
   async getSecondaryAdmin(email: string) {
     return this.secondaryAdmins.get(email) ?? null;
@@ -612,17 +609,17 @@ export class FirestoreRestStore implements StoreAdapter {
     this.docsBaseUrl = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents`;
   }
 
-  async listHiddenIncome(email: string): Promise<string[]> {
-    const path = 'bus_secondary_admins/' + await sha256Hex(email) + '/hidden_income';
-    const rows = await this.listCollection(path, await this.getToken());
-    return rows.map(d => d.bookingId).filter((id): id is string => typeof id === 'string');
+  async getSecondaryPayment(email: string): Promise<SecondaryPaymentDestination | null> {
+    const row = await this.getDoc('bus_secondary_payment', await sha256Hex(email), await this.getToken());
+    if (!row || row.ownerEmail !== email) return null;
+    return { bankName: String(row.bankName || ''), accountNumber: String(row.accountNumber || ''), accountHolder: String(row.accountHolder || ''), qrPayload: String(row.qrPayload || '') };
   }
-  async hideIncome(email: string, ids: string[]): Promise<void> {
+  async setSecondaryPayment(email: string, destination: SecondaryPaymentDestination): Promise<void> {
     const token = await this.getToken();
-    const path = 'bus_secondary_admins/' + await sha256Hex(email) + '/hidden_income';
-    await this.commitWrites(await Promise.all(ids.map(async id => ({
-      update: { name: this.docResourceName(path, await sha256Hex(id)), fields: toFsFields({ bookingId: id, hiddenAt: new Date().toISOString() }) },
-    }))), token);
+    await this.commitWrites([{ update: {
+      name: this.docResourceName('bus_secondary_payment', await sha256Hex(email)),
+      fields: toFsFields({ ...destination, ownerEmail: email, updatedAt: new Date().toISOString() }),
+    } }], token);
   }
   async getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null> {
     const d = await this.getDoc('bus_secondary_admins', await sha256Hex(email), await this.getToken());
