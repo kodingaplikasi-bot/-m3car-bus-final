@@ -11,3 +11,7 @@ run_worker_first = ["/api", "/api/*"]
 
 [triggers]
 crons = ["* * * * *"]
+
+[vars]
+FIREBASE_PROJECT_ID = "m3carbus-8c857"
+FIREBASE_DATABASE_ID = "(default)"

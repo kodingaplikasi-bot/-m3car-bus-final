@@ -1,9 +1,9 @@
 name: M3CAR BUS - validation
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'release/m3car-bus-cloudflare']
   push:
-    branches: ['fix/bus-firebase-sync-20261210','fix/bus-booking-bayar-di-pintu']
+    branches: ['fix/bus-firebase-sync-20261210','fix/bus-booking-bayar-di-pintu','fix/bus-firebase-production-id','release/m3car-bus-cloudflare']
   workflow_dispatch:
 permissions:
   contents: read
@@ -34,6 +34,9 @@ jobs:
           const health = await worker.fetch(new Request('https://bus.test/api/health'), env, ctx);
           assert.equal(health.status, 503);
           assert.equal((await health.json()).storageMode, 'unconfigured');
+          const dedicated = await worker.fetch(new Request('https://bus.test/api/health'), {...env,FIREBASE_PROJECT_ID:'m3carbus-8c857',FIREBASE_DATABASE_ID:'(default)'}, ctx);
+          assert.equal(dedicated.status,503);
+          assert.equal((await dedicated.json()).databaseIsolated,true);
           const wrong = { ...env, FIREBASE_PROJECT_ID: 'driver-app-7b40b', FIREBASE_DATABASE_ID: '(default)', FIREBASE_CLIENT_EMAIL:'test@example.com', FIREBASE_PRIVATE_KEY:'not-used' };
           const isolated = await worker.fetch(new Request('https://bus.test/api/health'), wrong, ctx);
           assert.equal(isolated.status,503);
