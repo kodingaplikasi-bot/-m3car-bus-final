@@ -1001,6 +1001,7 @@ async function requireBoss(
       response: jsonResponse({ error: 'Silakan login menggunakan akun Google Bos Bus yang terdaftar.' }, 401),
     };
   }
+  if (!caller.isAdmin && await store.getSecondaryAdmin(caller.emailLower)) return { ok: false, response: jsonResponse({ error: 'Admin Kedua hanya boleh mengakses dashboard pemasukan.' }, 403) };
   const data = await store.readState();
   let matched = data.bosses.find(
     (b) => b.active && b.ownerEmail.toLowerCase() === caller.emailLower,
@@ -1041,6 +1042,7 @@ async function requireConductor(
       ),
     };
   }
+  if (!caller.isAdmin && await store.getSecondaryAdmin(caller.emailLower)) return { ok: false, response: jsonResponse({ error: 'Admin Kedua tidak berhak mengakses operasi kondektur.' }, 403) };
   const data = await store.readState();
   const assignedBuses = data.buses.filter(
     (b) =>
@@ -1113,6 +1115,7 @@ export async function handleApiRequest(
         .filter((r) => caller.isAdmin || assignedBusIds.includes(r.busId))
         .map((r) => r.id);
 
+      const secondaryRole = caller.isAdmin ? null : await store.getSecondaryAdmin(caller.emailLower);
       const payload: AuthMeResponse = {
         authenticated: true,
         uid: caller.uid,
@@ -1120,13 +1123,13 @@ export async function handleApiRequest(
         emailVerified: caller.emailVerified,
         roles: {
           isAdmin: caller.isAdmin,
-          isSecondaryAdmin: !caller.isAdmin && caller.emailVerified && (await store.getSecondaryAdmin(caller.emailLower))?.active === true,
-          isBoss: Boolean(boss) || caller.isAdmin,
-          isConductor: assignedBuses.length > 0 || caller.isAdmin,
+          isSecondaryAdmin: caller.emailVerified && secondaryRole?.active === true,
+          isBoss: !secondaryRole && (Boolean(boss) || caller.isAdmin),
+          isConductor: !secondaryRole && (assignedBuses.length > 0 || caller.isAdmin),
         },
-        bossId: boss?.id ?? (caller.isAdmin ? data.bosses[0]?.id ?? null : null),
-        assignedBusIds,
-        assignedRouteIds,
+        bossId: secondaryRole ? null : (boss?.id ?? (caller.isAdmin ? data.bosses[0]?.id ?? null : null)),
+        assignedBusIds: secondaryRole ? [] : assignedBusIds,
+        assignedRouteIds: secondaryRole ? [] : assignedRouteIds,
       };
       return jsonResponse(payload);
     }
@@ -1234,6 +1237,7 @@ export async function handleApiRequest(
         }
       }
 
+      if (conductorCaller && !conductorCaller.isAdmin && await store.getSecondaryAdmin(conductorCaller.emailLower)) return jsonResponse({ error: 'Admin Kedua tidak berhak membuat pesanan kondektur.' }, 403);
       type LockOutcome =
         | { ok: false; statusCode: number; error: string; conflict?: number[] }
         | { ok: true; booking: BookingRecord };
