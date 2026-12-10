@@ -77,6 +77,7 @@ export interface SeatLockReleaseParams {
 
 export interface SecondaryAdmin {
   email: string;
+  allBusIncome?: boolean;
   active: boolean;
   updatedBy: string;
   updatedAt: string;
@@ -84,6 +85,8 @@ export interface SecondaryAdmin {
 
 export interface StoreAdapter {
   getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null>;
+  listHiddenIncome(email: string): Promise<string[]>;
+  hideIncome(email: string, ids: string[]): Promise<void>;
   listSecondaryAdmins(): Promise<SecondaryAdmin[]>;
   setSecondaryAdmin(record: SecondaryAdmin): Promise<void>;
   assignConductor(busId: string, email: string, actor: string): Promise<boolean>;
@@ -358,6 +361,13 @@ export class MemoryStore implements StoreAdapter {
   private seatLocks = new Map<string, MemorySeatLock>();
   private backupPayloads = new Map<string, string>();
   private secondaryAdmins = new Map<string, SecondaryAdmin>();
+  private hiddenIncome = new Map<string, Set<string>>();
+  async listHiddenIncome(email: string) { return [...(this.hiddenIncome.get(email) ?? [])]; }
+  async hideIncome(email: string, ids: string[]) {
+    const hidden = this.hiddenIncome.get(email) ?? new Set<string>();
+    ids.forEach(id => hidden.add(id));
+    this.hiddenIncome.set(email, hidden);
+  }
 
   async getSecondaryAdmin(email: string) {
     return this.secondaryAdmins.get(email) ?? null;
@@ -602,6 +612,18 @@ export class FirestoreRestStore implements StoreAdapter {
     this.docsBaseUrl = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents`;
   }
 
+  async listHiddenIncome(email: string): Promise<string[]> {
+    const path = 'bus_secondary_admins/' + await sha256Hex(email) + '/hidden_income';
+    const rows = await this.listCollection(path, await this.getToken());
+    return rows.map(d => d.bookingId).filter((id): id is string => typeof id === 'string');
+  }
+  async hideIncome(email: string, ids: string[]): Promise<void> {
+    const token = await this.getToken();
+    const path = 'bus_secondary_admins/' + await sha256Hex(email) + '/hidden_income';
+    await this.commitWrites(await Promise.all(ids.map(async id => ({
+      update: { name: this.docResourceName(path, await sha256Hex(id)), fields: toFsFields({ bookingId: id, hiddenAt: new Date().toISOString() }) },
+    }))), token);
+  }
   async getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null> {
     const d = await this.getDoc('bus_secondary_admins', await sha256Hex(email), await this.getToken());
     return d && d.email === email && typeof d.active === 'boolean' ? d as unknown as SecondaryAdmin : null;
