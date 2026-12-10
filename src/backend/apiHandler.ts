@@ -2159,14 +2159,14 @@ export async function handleApiRequest(
         if(candidate.status==='checked_in')return {ok:false,status:409,error:'Kode booking sudah digunakan.'};
         if(candidate.doorPayment&&candidate.paymentStatus==='pending'){
           if(!candidate.bookingCode||candidate.bookingCode.toUpperCase()!==targetCode)return {ok:false,status:400,error:'Masukkan kode booking resmi.'};
-          if(Date.now()>=Date.parse(candidate.paymentHoldExpiresAt||''))return {ok:false,status:409,error:'Booking hangus; pesan ulang kursi jika tersedia.'};
+          if(!candidate.paymentHoldExpiresAt||!Number.isFinite(Date.parse(candidate.paymentHoldExpiresAt))||Date.now()>=Date.parse(candidate.paymentHoldExpiresAt))return {ok:false,status:409,error:'Booking hangus; pesan ulang kursi jika tersedia.'};
           const method=body.paymentMethod;
           if(method!=='CASH'&&method!=='TRANSFER')return {ok:false,status:400,error:'Pilih SUDAH BAYAR - CASH atau TRANSFER setelah dana diterima.'};
           if(!auth.caller.isAdmin && (candidate.secondaryPaymentEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Daerah kendaraan berubah. Hubungi Admin Utama.'};
           const q=await store.getRegionQuota(candidate.secondaryPaymentEmail||'');
           if(q.remaining<candidate.seatNumbers.length||Number(q.holds[candidate.id])!==candidate.seatNumbers.length)return {ok:false,status:409,error:'Token tidak cukup. Hubungi Admin Utama.'};
           await settleOrderAsPaid(data,candidate,auth.caller.email);
-          candidate.paymentMethod=method;candidate.paymentConductorName=liveBus.conductorName||auth.caller.email;
+          candidate.paymentMethod=method;candidate.paymentConductorName=auth.caller.isAdmin?'Admin Utama':liveBus.conductorName||auth.caller.email;
           candidate.status='checked_in';candidate.checkedInAt=new Date().toISOString();
           appendAudit(data,auth.caller.email,'transaksi','BAYAR_DI_PINTU',`Kode ${candidate.bookingCode}; Kenek ${candidate.paymentConductorName}; ${method}; ${candidate.checkedInAt}; ${candidate.seatNumbers.length} kursi.`);
           await store.markSeatLocksPaid({routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime,seatNumbers:candidate.seatNumbers,orderId:candidate.id});
