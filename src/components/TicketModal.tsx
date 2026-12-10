@@ -113,7 +113,7 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
       `E-TIKET ${BUS_BRAND}`,
       `Kode Booking: ${displayBookingCode}`,
       `No. Transaksi: ${booking.txId || '-'}`,
-      `Status Pembayaran: ${booking.paymentStatus.toUpperCase()}`,
+      'Status Pembayaran: SUDAH BAYAR',
       `Rute: ${routeLabel}`,
       `Pemberhentian: ${stopsText}`,
       `Tanggal: ${formatIndonesianDate(booking.date)}`,
@@ -251,7 +251,7 @@ export default function TicketModal({ booking, onClose }: TicketModalProps) {
             <div className="text-right">
               <p className="text-xs text-slate-400">Status</p>
               <p className="text-sm font-semibold text-emerald-400">
-                {booking.status === 'checked_in' ? 'Sudah Check-In' : 'PAID · Sah & Aktif'}
+                {booking.status === 'checked_in' ? 'Sudah Check-In' : 'SUDAH BAYAR · Sah & Aktif'}
               </p>
               {booking.paymentQrLabel && (
                 <p className="text-[11px] text-slate-400 truncate max-w-[170px]">
