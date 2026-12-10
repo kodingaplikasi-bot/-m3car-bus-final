@@ -3,6 +3,7 @@ import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { formatRupiah } from '../constants/busConfig.ts';
 import { subscribePublicSync } from '../firebase.ts';
+import type { SecondaryPaymentDestination } from '../types/bus.ts';
 
 type Row = { id: string; code: string; paidAt: string; route: string; gross: number; commission: number; net: number };
 type Income = { totals: { gross: number; commission: number; net: number }; scope: string; rows: Row[] };
@@ -12,6 +13,24 @@ export default function SecondaryIncome({ token, onLogout }: { token: string; on
   const [data, setData] = useState<Income | null>(null);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
+  const [destination, setDestination] = useState<SecondaryPaymentDestination>({bankName:'',accountNumber:'',accountHolder:'',qrPayload:''});
+  const [paymentReady, setPaymentReady] = useState(false);
+  useEffect(() => {
+    setPaymentReady(false);
+    fetch('/api/admin/access/payment',{headers:{Authorization:'Bearer '+token},cache:'no-store'})
+      .then(async r=>{ if(!r.ok) throw Error('Gagal memuat rekening sendiri.'); const body=await r.json(); if(body.destination) setDestination(body.destination); setPaymentReady(true); })
+      .catch(e=>setMessage(e.message));
+  },[token]);
+  async function savePayment() {
+    if (!paymentReady) return;
+    setBusy(true); setMessage('');
+    try {
+      const r = await fetch('/api/admin/access/payment',{method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(destination)});
+      const body=await r.json(); if(!r.ok) throw Error(body.error || 'Gagal menyimpan.');
+      setMessage('Rekening / QRIS milik Anda tersimpan untuk pesanan baru.');
+    } catch(e) {setMessage(e instanceof Error?e.message:'Gagal menghubungi server.');}
+    finally {setBusy(false);}
+  }
   const load = useCallback(async () => {
     try {
       const r = await fetch('/api/admin/access/income', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
@@ -26,18 +45,6 @@ export default function SecondaryIncome({ token, onLogout }: { token: string; on
     const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 12000);
     return () => { unsub(); clearInterval(timer); };
   }, [load]);
-  const hide = async (ids: string[]) => {
-    if (!ids.length || !window.confirm('Hapus riwayat dari tampilan Anda? Data asli dan total pendapatan tetap tersimpan.')) return;
-    setBusy(true); setMessage('');
-    try {
-      for (let i=0;i<ids.length;i+=200) {
-        const r = await fetch('/api/admin/access/income/hide', { method:'PUT', headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({ids:ids.slice(i,i+200)}) });
-        if (!r.ok) throw new Error('Sebagian atau seluruh riwayat gagal disembunyikan.');
-      }
-      setMessage('Riwayat di tampilan Anda disembunyikan.');
-    } catch(e) { setMessage(e instanceof Error ? e.message : 'Gagal menyimpan.'); }
-    finally { await load(); setBusy(false); }
-  };
   const pdf = () => {
     if (!data) return;
     const doc = new jsPDF();
@@ -53,10 +60,16 @@ export default function SecondaryIncome({ token, onLogout }: { token: string; on
   return <section className="flex-1 overflow-auto p-4 text-white space-y-4 bg-[#111827]">
     <header className="flex justify-between items-center gap-2"><h1 className="font-bold text-lg">Pendapatan Admin Kedua</h1><button onClick={onLogout} className="underline">Keluar</button></header>
     <p className="text-sm text-slate-300">Hanya pembayaran yang terverifikasi. Angka merupakan catatan aplikasi, bukan saldo bank.</p>
+    <form className="space-y-2 rounded-xl border border-slate-700 p-3" onSubmit={e=>{e.preventDefault();void savePayment();}}>
+      <h2 className="font-bold">Rekening / QRIS saya</h2>
+      <p className="text-xs text-slate-300">Hanya Anda yang bisa mengubah tujuan pembayaran milik Anda. Gunakan rekening atau QRIS statis resmi milik sendiri. Pesanan yang sudah dibuat tidak berubah.</p>
+      {([['bankName','Nama bank'],['accountNumber','Nomor rekening'],['accountHolder','Nama pemilik rekening'],['qrPayload','Payload QRIS statis']] as const).map(([key,label])=><label key={key} className="block text-xs">{label}<input className="block w-full rounded-lg border border-slate-600 bg-slate-800 p-2 text-white" value={destination[key]} onChange={e=>setDestination(d=>({...d,[key]:e.target.value}))} inputMode={key==='accountNumber'?'numeric':'text'} /></label>)}
+      <button disabled={busy||!paymentReady} className="rounded-lg bg-orange-500 px-3 py-2 text-slate-950 font-bold disabled:opacity-50">Simpan rekening / QRIS saya</button>
+    </form>
     {data && <><div className="grid gap-2 sm:grid-cols-3">{[['Uang masuk',data.totals.gross],['Potongan komisi',data.totals.commission],['Pendapatan bersih',data.totals.net]].map(([name,value])=><div key={name} className="rounded-xl border border-slate-700 p-3"><p className="text-xs text-slate-400">{name}</p><p className="font-bold text-xl">{formatRupiah(Number(value))}</p></div>)}</div>
-      <p className="text-xs text-slate-400">{data.scope==='all_bus'?'Cakupan: seluruh BUS (diizinkan Admin Utama)':'Cakupan: transaksi dengan email pemilik yang sama.'} Total tidak berubah ketika riwayat disembunyikan.</p>
-      <div className="flex flex-wrap gap-2"><button onClick={pdf} className="bg-orange-500 text-slate-950 font-bold rounded-lg px-3 py-2">Simpan PDF</button><button disabled={busy||!data.rows.length} onClick={()=>void hide(data.rows.map(b=>b.id))} className="border border-slate-600 rounded-lg px-3 py-2 disabled:opacity-50">Hapus riwayat tampilan</button><button onClick={()=>void load()} className="underline">Segarkan</button></div>
-      <div className="space-y-2">{data.rows.map(b=><article key={b.id} className="rounded-lg border border-slate-700 p-3"><div className="flex justify-between gap-2"><strong>{b.code}</strong><span className="text-green-400">SUDAH BAYAR</span></div><p>{b.route}</p><p className="text-xs text-slate-400">{fmtDate(b.paidAt)}</p><p className="text-sm">Masuk {formatRupiah(b.gross)} · Komisi {formatRupiah(b.commission)}</p><div className="flex justify-between"><strong>Bersih {formatRupiah(b.net)}</strong><button disabled={busy} onClick={()=>void hide([b.id])} className="underline text-slate-300">Hapus tampilan</button></div></article>)}{!data.rows.length&&<p>Belum ada riwayat yang tampil.</p>}</div>
+      <p className="text-xs text-slate-400">{data.scope==='all_bus'?'Cakupan: seluruh BUS (diizinkan Admin Utama)':'Cakupan: transaksi dengan email pemilik yang sama.'} Riwayat transaksi dan komisi tidak dapat dihapus.</p>
+      <div className="flex flex-wrap gap-2"><button onClick={pdf} className="bg-orange-500 text-slate-950 font-bold rounded-lg px-3 py-2">Simpan PDF</button><button onClick={()=>void load()} className="underline">Segarkan</button></div>
+      <div className="space-y-2">{data.rows.map(b=><article key={b.id} className="rounded-lg border border-slate-700 p-3"><div className="flex justify-between gap-2"><strong>{b.code}</strong><span className="text-green-400">SUDAH BAYAR</span></div><p>{b.route}</p><p className="text-xs text-slate-400">{fmtDate(b.paidAt)}</p><p className="text-sm">Masuk {formatRupiah(b.gross)} · Komisi {formatRupiah(b.commission)}</p><div className="flex justify-between"><strong>Bersih {formatRupiah(b.net)}</strong></div></article>)}{!data.rows.length&&<p>Belum ada riwayat yang tampil.</p>}</div>
     </>}{message&&<p role="status">{message}</p>}{!data&&!message&&<p>Memuat pemasukan...</p>}
   </section>;
 }
