@@ -156,30 +156,34 @@ function appendWalletTx(store: StoreData, tx: WalletTransactionRecord) {
   }
 }
 
+import { readVehicle, applyVehicleRoutes, vehicleSnapshot, vehicleKey, VehicleError } from './vehicleIdentity.ts';
+
 function generateOrderId(date: string): string {
   const compact = date.replace(/-/g, '').slice(2);
   return `ORD-${compact}-${randomHex(3).toUpperCase()}`;
 }
 
-function generateBookingCode(date: string): string {
+function generateBookingCode(date: string, vehicleCode?: string): string {
+  if (vehicleCode && vehicleKey(vehicleCode)) return `M3C-${vehicleKey(vehicleCode)}-${randomHex(5).toUpperCase()}`;
   const compact = date.replace(/-/g, '').slice(2);
   return `M3C-${compact}-${randomHex(2).toUpperCase()}`;
 }
 
-function issueUniqueBookingCode(store: StoreData, date: string): string {
+function issueUniqueBookingCode(store: StoreData, date: string, vehicleCode?: string): string {
   const used = new Set<string>();
   for (const b of store.bookings) {
     if (b.id) used.add(b.id.toUpperCase());
     if (b.bookingCode) used.add(b.bookingCode.toUpperCase());
   }
-  let code = generateBookingCode(date);
+  let code = generateBookingCode(date, vehicleCode);
   while (used.has(code.toUpperCase())) {
-    code = generateBookingCode(date);
+    code = generateBookingCode(date, vehicleCode);
   }
   return code;
 }
 
-function generateTxId(date: string): string {
+function generateTxId(date: string, vehicleCode?: string): string {
+  if (vehicleCode && vehicleKey(vehicleCode)) return `TRX-${vehicleKey(vehicleCode)}-${randomHex(5).toUpperCase()}`;
   const compact = date.replace(/-/g, '').slice(2);
   return `TRX-${compact}-${randomHex(3).toUpperCase()}`;
 }
@@ -285,7 +289,7 @@ async function settleOrderAsPaid(
   verifiedBy: string,
   opts?: { gatewayTransactionId?: string; gatewayStatus?: string; keepRecoveredStatus?: boolean },
 ): Promise<string> {
-  const code = order.bookingCode || issueUniqueBookingCode(store, order.date);
+  const code = order.bookingCode || issueUniqueBookingCode(store, order.date, order.busVehicleCode);
   order.bookingCode = code;
   order.qrToken = await generateQrToken({
     id: code,
@@ -500,6 +504,7 @@ function buildPublicConfig(store: StoreData, env: AppEnv): PublicSystemConfig {
         id: b.id,
         name: b.name,
         codeNumber: b.codeNumber,
+        poName:b.poName, vehicleCode:b.vehicleCode, plateNumber:b.plateNumber, busType:b.busType, busColor:b.busColor, frontPhoto:b.frontPhoto, rearPhoto:b.rearPhoto,
         seatCount: b.seatCount,
         seatLayout: b.seatLayout,
         schedules: b.schedules,
@@ -1296,6 +1301,7 @@ export async function handleApiRequest(
 
         const bus = data.buses.find((b) => b.id === route.busId);
         if (!bus || !bus.active) return { ok: false, statusCode: 400, error: 'Armada tidak aktif.' };
+        if (typeof body.busId==='string' && body.busId!==bus.id) return {ok:false,statusCode:409,error:'Armada berubah. Pilih kembali bus sebelum memesan.'};
         const receiver = (bus.ownerBossEmail || '').trim().toLowerCase();
         const receiverRole = receiver ? await store.getSecondaryAdmin(receiver) : null;
         const destination = receiverRole?.active && receiverRole.regionSlot ? await store.getSecondaryPayment(receiver) : null;
@@ -1391,7 +1397,7 @@ export async function handleApiRequest(
         while (existingOrderIds.has(orderId.toUpperCase())) {
           orderId = generateOrderId(date);
         }
-        const txId = generateTxId(date);
+        const txId = generateTxId(date, bus.vehicleCode);
 
         const totalPrice = uniqueSeats.length * fare.pricePerSeat;
         const commissionAmount = uniqueSeats.length * fare.commissionPerSeat;
@@ -1436,6 +1442,7 @@ export async function handleApiRequest(
           busId: bus?.id ?? route.busId,
           busName: bus?.name ?? BUS_BRAND,
           busCodeNumber: bus?.codeNumber ?? 'M3C-01',
+          ...vehicleSnapshot(bus),
           ownerBossEmail: bus?.ownerBossEmail || boss?.ownerEmail || CENTRAL_ADMIN_EMAIL,
           conductorEmail: bus?.conductorEmail || CENTRAL_ADMIN_EMAIL,
           date,
@@ -3056,7 +3063,7 @@ export async function handleApiRequest(
         if (method === 'GET' && path === '/api/admin/access/income') {
           const rows = eligible.map(b => ({
             id: b.id, code: b.bookingCode, paidAt: b.paymentVerifiedAt || b.createdAt,
-            route: b.route, gross: b.totalPrice, commission: b.commissionAmount ?? 0,
+            route: b.route, busPoName:b.busPoName||b.busName, busVehicleCode:b.busVehicleCode||b.busCodeNumber, busPlateNumber:b.busPlateNumber, busConductorName:b.busConductorName, txId:b.txId, gross: b.totalPrice, commission: b.commissionAmount ?? 0,
             net: b.netBusRevenue ?? b.totalPrice - (b.commissionAmount ?? 0),
           }));
           const totals = rows.reduce((t, b) => ({ gross: t.gross + b.gross, commission: t.commission + b.commission, net: t.net + b.net }), { gross: 0, commission: 0, net: 0 });
@@ -3126,6 +3133,43 @@ export async function handleApiRequest(
         return jsonResponse({ ok: true });
       }
       return jsonResponse({ error: 'Metode tidak diizinkan.' }, 405);
+    }
+
+    // Own-region fleet management. Bos may create drafts and edit identity only;
+    // primary controls activation, assignment, fares on existing routes, and finance.
+    if(path==='/api/bos/fleet' || path.startsWith('/api/bos/fleet/')){
+      const caller=await resolveCaller(request,env,options);
+      if(!caller?.emailVerified)return jsonResponse({error:'Login Google terverifikasi wajib.'},401);
+      const reg=await store.getSecondaryAdmin(caller.emailLower);
+      if(!reg?.active||!reg.regionSlot)return jsonResponse({error:'Akses Bos daerah ditolak.'},403);
+      const owns=(b:BusUnit)=>(b.ownerBossEmail||'').trim().toLowerCase()===caller.emailLower;
+      if(method==='GET'&&path==='/api/bos/fleet'){
+        const data=await store.readState();
+        return jsonResponse({buses:data.buses.filter(owns).map(b=>({...b,conductorEmail:undefined,conductorPhone:undefined,walletBalance:undefined}))});
+      }
+      if((method==='POST'&&path==='/api/bos/fleet')||(method==='PUT'&&path.startsWith('/api/bos/fleet/'))){
+        const body=await parseJsonBody(request);
+        return await store.withLock(async()=>{
+          const data=await store.readState();
+          const existing=method==='PUT'?data.buses.find(b=>b.id===decodeURIComponent(path.slice('/api/bos/fleet/'.length))&&owns(b)):undefined;
+          if(method==='PUT'&&!existing)return jsonResponse({error:'Armada tidak ditemukan.'},404);
+          if(existing&&(body.routeOrigin!==existing.routeOrigin||body.routeDestination!==existing.routeDestination||Number(body.fare)!==existing.fare)){
+            // Older units without identity fields may use their existing primary route values.
+            const route=data.routes.find(r=>r.busId===existing.id&&r.directionType==='outbound')||data.routes.find(r=>r.busId===existing.id);
+            if(route&&(body.routeOrigin!==route.origin||body.routeDestination!==route.destination||Number(body.fare)!==route.basePrice))return jsonResponse({error:'Rute dan tarif armada aktif diatur Admin Utama.'},403);
+          }
+          const v=readVehicle(body,data.buses,existing?.id);
+          if(existing){Object.assign(existing,v,{name:v.poName,codeNumber:v.vehicleCode});}
+          else{
+            const boss=data.bosses.find(b=>b.ownerEmail.toLowerCase()===caller.emailLower);
+            const bus:BusUnit={...v,id:'bus-'+randomHex(8),name:v.poName,codeNumber:v.vehicleCode,seatCount:20,seatLayout:'2-2',schedules:DEFAULT_SCHEDULES.map(s=>({...s})),ownerBossId:boss?.id??null,ownerBossEmail:caller.emailLower,conductorName:'Belum ditugaskan',conductorPhone:'',conductorEmail:'',walletBalance:0,active:false};
+            data.buses.push(bus);applyVehicleRoutes(data,bus,v);
+          }
+          await saveWithSync(store,data,{eventType:'config_updated'});
+          return jsonResponse({ok:true},method==='POST'?201:200);
+        });
+      }
+      return jsonResponse({error:'Metode tidak diizinkan.'},405);
     }
 
     // 7. ADMIN.M3CAR.ID Endpoints
@@ -3377,12 +3421,14 @@ export async function handleApiRequest(
 
       const overview = await store.withLock(async () => {
         const data = await store.readState();
-        const id = `bus-${slugifyId(name)}-${randomHex(2)}`;
+        const vehicle=readVehicle(body,data.buses);
+        const id = `bus-${slugifyId(name)}-${randomHex(8)}`;
         const boss = ownerBossId ? data.bosses.find((b) => b.id === ownerBossId) : undefined;
         const bus: BusUnit = {
+          ...vehicle,
           id,
-          name,
-          codeNumber,
+          name:vehicle.poName,
+          codeNumber:vehicle.vehicleCode,
           seatCount,
           seatLayout,
           schedules: sanitizeSchedules(
@@ -3399,6 +3445,7 @@ export async function handleApiRequest(
         };
         if (data.buses.some(b=>(b.conductorEmail||'').toLowerCase()===(bus.conductorEmail||'').toLowerCase()&&(b.ownerBossEmail||'').toLowerCase()!==(bus.ownerBossEmail||'').toLowerCase()) && bus.conductorEmail!==CENTRAL_ADMIN_EMAIL) throw new RegionQuotaError('Kondektur sudah terdaftar pada daerah lain.');
         data.buses.push(bus);
+        applyVehicleRoutes(data,bus,vehicle);
         appendAudit(
           data,
           auth.caller.email,
@@ -3492,6 +3539,8 @@ export async function handleApiRequest(
         const data = await store.readState();
         const bus = data.buses.find((b) => b.id === busId);
         if (!bus) return null;
+        const vehicle=readVehicle(body,data.buses,bus.id);
+        Object.assign(bus,vehicle);
 
         if (typeof body.name === 'string' && body.name.trim()) bus.name = body.name.trim();
         if (typeof body.codeNumber === 'string' && body.codeNumber.trim()) {
@@ -3518,6 +3567,9 @@ export async function handleApiRequest(
         }
         if (typeof body.conductorPhone === 'string') bus.conductorPhone = body.conductorPhone.trim();
         if (typeof body.active === 'boolean') bus.active = body.active;
+        bus.name=vehicle.poName;bus.codeNumber=vehicle.vehicleCode;
+        applyVehicleRoutes(data,bus,vehicle);
+        for(const r of data.routes.filter(r=>r.busId===bus.id))r.active=bus.active;
         if (data.buses.some(b=>b.id!==bus.id&&(b.conductorEmail||'').toLowerCase()===(bus.conductorEmail||'').toLowerCase()&&(b.ownerBossEmail||'').toLowerCase()!==(bus.ownerBossEmail||'').toLowerCase()) && bus.conductorEmail!==CENTRAL_ADMIN_EMAIL) throw new RegionQuotaError('Kondektur sudah terdaftar pada daerah lain.');
 
         appendAudit(
@@ -4563,6 +4615,7 @@ export async function handleApiRequest(
 
     return jsonResponse({ error: `Endpoint ${method} ${path} tidak ditemukan.` }, 404);
   } catch (err) {
+    if(err instanceof VehicleError)return jsonResponse({error:err.message},409);
     if(err instanceof RegionQuotaError)return jsonResponse({error:err.message},409);
     console.error('M3CAR API Error:', err);
     return jsonResponse(
