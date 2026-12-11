@@ -722,10 +722,25 @@ export class FirestoreRestStore implements StoreAdapter {
     return rows.filter(d => typeof d.email === 'string' && typeof d.active === 'boolean') as unknown as SecondaryAdmin[];
   }
   private async readVersioned(collection: string, id: string, token: string): Promise<FsDocument|null> {
-    const res=await fetch(this.docsBaseUrl+'/'+collection+'/'+safeDocId(id),{headers:{Authorization:'Bearer '+token}});
-    if(res.status===404)return null;
-    if(!res.ok)throw new RegionQuotaError('Gagal membaca data daerah.');
-    return await res.json() as FsDocument;
+    const url=this.docsBaseUrl+'/'+collection+'/'+safeDocId(id);
+    for(let attempt=0;attempt<3;attempt++){
+      let res:Response;
+      try{res=await fetch(url,{headers:{Authorization:'Bearer '+token}});}
+      catch{
+        if(attempt===2)throw new Error('Koneksi database BUS terputus. Coba lagi.');
+        await new Promise(resolve=>setTimeout(resolve,200*(attempt+1)));continue;
+      }
+      if(res.status===404)return null;
+      if(res.ok)return await res.json() as FsDocument;
+      if((res.status===429||res.status>=500)&&attempt<2){
+        await res.body?.cancel().catch(()=>undefined);
+        await new Promise(resolve=>setTimeout(resolve,200*(attempt+1)));continue;
+      }
+      if(res.status===429)throw new Error('Batas layanan database BUS tercapai (429). Periksa kuota Firestore.');
+      if(res.status===401||res.status===403)throw new Error('Akses server ke database BUS ditolak ('+res.status+'). Periksa akun layanan dan izin Firestore.');
+      throw new Error('Database BUS gagal dibaca ('+res.status+'). Coba lagi.');
+    }
+    throw new Error('Database BUS belum dapat diakses.');
   }
   private versionedWrite(collection:string,id:string,fields:Record<string,unknown>,old:FsDocument|null) {
     return {update:{name:this.docResourceName(collection,id),fields:toFsFields(fields)},currentDocument:old?.updateTime?{updateTime:old.updateTime}:{exists:false}};

@@ -89,24 +89,23 @@ funded.buses[0].walletBalance=250000; funded.bosses[0].walletBalance=250000;
 await checkoutStore.saveState(funded);
 assert.equal((await checkout('/api/admin/access/secondary','PUT',CENTRAL_ADMIN_EMAIL,{email:secondary,active:true,regionSlot:1,regionName:'Labuan'})).status,200);
 assert.equal((await checkout('/api/admin/access/payment','PUT',secondary,destination)).status,200);
-assert.equal((await checkout('/api/bookings','POST',undefined,bookingBody)).status,409);
 assert.equal((await checkout('/api/admin/access/tokens','PUT',secondary,{email:secondary,amount:45,requestId:'test-refill-1'})).status,403);
-assert.equal((await checkout('/api/admin/access/tokens','PUT',CENTRAL_ADMIN_EMAIL,{email:secondary,amount:1,requestId:'test-refill-1'})).status,200);
-assert.equal((await checkout('/api/admin/access/tokens','PUT',CENTRAL_ADMIN_EMAIL,{email:secondary,amount:1,requestId:'test-refill-1'})).status,200);
+assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,0);
 const bookingRes = await checkout('/api/bookings','POST',undefined,bookingBody);
 const bookingJson = await bookingRes.json();
 assert.equal(bookingRes.status,201,JSON.stringify(bookingJson));
 const order=bookingJson.booking;
 assert.match(order.bookingCode,/^M3C-AP128-/);assert.equal(order.paymentStatus,'pending');
-assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,1);
-assert.equal((await checkout('/api/bookings','POST',undefined,{...bookingBody,seatNumbers:[2]})).status,409);
+assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,0);
+assert.equal((await checkout('/api/bookings','POST',undefined,bookingBody)).status,409);
 assert.equal(order.totalPrice,100000);
 assert.equal(order.commissionAmount,10000);
 assert.equal((await checkoutStore.readState()).buses[0].walletBalance,240000);
 assert.equal((await checkoutStore.readState()).bosses[0].walletBalance,240000);
 assert.equal(order.netBusRevenue,90000);
 assert.equal(order.secondaryPayment,undefined);
-assert.equal(order.secondaryPaymentEmail,secondary);
+assert.equal(order.secondaryPaymentEmail,undefined);
+assert.equal(order.ownerBossEmail,secondary);
 assert.equal((await checkout('/api/admin/access/payment','PUT',CENTRAL_ADMIN_EMAIL,{...destination,accountNumber:'9999999999'})).status,403);
 assert.equal((await checkout('/api/admin/access/payment','PUT',secondary,{...destination,accountNumber:'2222222222'})).status,200);
 const old = await (await checkout('/api/payments/'+order.id+'/status','GET')).json();
@@ -124,17 +123,20 @@ assert.equal((await checkoutStore.readState()).bookings.find(b=>b.id===order.id)
 assert.equal((await checkout('/api/conductor/checkin','POST',conductor,{code:order.bookingCode,action:'checkin'})).status,200);
 const paid = (await (await checkout('/api/payments/'+order.id+'/status','GET')).json()).booking;
 assert.equal(paid.paymentStatus,'paid');assert.equal(paid.paymentMethod,'CASH');assert.equal(paid.status,'checked_in');assert.equal(paid.paymentVerifiedBy,conductor);assert.ok(paid.paymentConductorName);
-assert.equal(paid.tokenConsumed,true);
+assert.notEqual(paid.tokenConsumed,true);
 assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,0);
-assert.equal((await checkoutStore.getRegionQuota(secondary)).used,1);
+assert.equal((await checkoutStore.getRegionQuota(secondary)).used,0);
 assert.ok(paid.bookingCode);
 const visible=await (await checkout('/api/admin/access/income','GET',secondary)).json();
 assert.deepEqual(visible.totals,{gross:100000,commission:10000,net:90000});
 assert.equal(visible.rows[0].code,paid.bookingCode);
 assert.equal((await checkout('/api/conductor/checkin','POST',conductor,{code:order.bookingCode,paymentMethod:'CASH'})).status,409);
 assert.equal((await checkout('/api/conductor/bookings/'+order.id,'DELETE',conductor)).status,403);
-assert.equal((await checkoutStore.getRegionQuota(secondary)).used,1);
-assert.equal((await checkout('/api/bookings','POST',undefined,{...bookingBody,seatNumbers:[2]})).status,409);
+assert.equal((await checkoutStore.getRegionQuota(secondary)).used,0);
+assert.equal((await checkout('/api/bookings','POST',undefined,bookingBody)).status,409);
+assert.equal((await checkout('/api/admin/access/tokens','PUT',CENTRAL_ADMIN_EMAIL,{email:secondary,amount:1,requestId:'test-refill-1'})).status,200);
+assert.equal((await checkout('/api/admin/access/tokens','PUT',CENTRAL_ADMIN_EMAIL,{email:secondary,amount:1,requestId:'test-refill-1'})).status,200);
+assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,1);
 const ledgers=(await checkoutStore.readState()).walletTransactions.filter(x=>x.referenceId===order.id);
 assert.equal(ledgers.filter(x=>x.type==='ticket_credit').length,0);
 assert.equal((await checkoutStore.readState()).buses[0].walletBalance,240000);
@@ -230,8 +232,8 @@ try{
  assert.equal((await doorCall('/api/conductor/checkin','POST',conductor,{code:b.bookingCode,action:'pay',paymentMethod:'TRANSFER'})).status,200);
  assert.equal((await doorCall('/api/conductor/checkin','POST',conductor,{code:b.bookingCode,action:'checkin'})).status,200);
  const paidDoor=(await (await doorCall('/api/payments/'+b.id+'/status','GET')).json()).booking;
- assert.equal(paidDoor.tokenSeatsConsumed,2);assert.equal(paidDoor.totalPrice,90000);assert.equal(paidDoor.commissionAmount,9000);
- assert.equal((await doorStore.getRegionQuota(secondary)).remaining,8);
+ assert.equal(paidDoor.tokenSeatsConsumed,undefined);assert.equal(paidDoor.totalPrice,90000);assert.equal(paidDoor.commissionAmount,9000);
+ assert.equal((await doorStore.getRegionQuota(secondary)).remaining,10);
  assert.equal((await doorCall('/api/conductor/checkin','POST',conductor,{code:b.bookingCode,paymentMethod:'TRANSFER'})).status,409);
  const later=(await (await doorCall('/api/bookings','POST',undefined,{...body,seatNumbers:[3]})).json()).booking;
  assert.ok(later.bookingCode);
@@ -244,12 +246,12 @@ try{
  await doorCall('/api/seats?routeId='+doorRoute.id+'&date=2027-01-20&time=08:45','GET');
  assert.equal((await doorStore.readState()).buses[0].walletBalance,241000);
  assert.equal((await doorStore.readState()).walletTransactions.filter(w=>w.referenceId===later.id&&w.type==='commission_refund').length,1);
- assert.equal((await doorStore.getRegionQuota(secondary)).remaining,8);
+ assert.equal((await doorStore.getRegionQuota(secondary)).remaining,10);
  assert.equal((await doorCall('/api/conductor/checkin','POST',conductor,{code:later.bookingCode,paymentMethod:'CASH'})).status,403);
  const walk=await doorCall('/api/bookings','POST',conductor,{...body,seatNumbers:[3],source:'kondektur'});
  assert.equal(walk.status,201,JSON.stringify(await walk.json()));
 }finally{Date.now=realNow;}
-console.log('PASS: two seats per WhatsApp, two tokens per paid two-seat booking, 08:30 WIB expiry and released seat');
+console.log('PASS: two seats per WhatsApp, no new regional token deduction, expiry and released seat');
 
  // Central-owned fleet without regional registration: two real top-up approvals,
  // pending order appears in all three portals; wallet debit and expiry refund once.
@@ -333,3 +335,30 @@ console.log('PASS: two seats per WhatsApp, two tokens per paid two-seat booking,
  assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{clear:true})).status,200);
  assert.equal((await (await centralCall('/api/bos/topup-bank','GET',CENTRAL_ADMIN_EMAIL)).json()).bank,null);
  console.log('PASS: official bank configuration authorization, BOS read, clear and passenger isolation');
+
+ // Region service failure must not deny a verified assigned conductor or owner,
+ // and cannot grant an unrelated user access.
+ const unrestricted=new MemoryStore();
+ const us=await unrestricted.readState();const ub=us.buses[0], ur=us.routes.find(r=>r.busId===ub.id)!;
+ ub.conductorEmail=conductor;ub.ownerBossEmail=secondary;us.bosses[0].ownerEmail=secondary;
+ ub.walletBalance=100000;us.bosses[0].walletBalance=100000;
+ await unrestricted.saveState(us);
+ unrestricted.getSecondaryAdmin=async()=>{throw Error('Region service unavailable');};
+ unrestricted.getRegionQuota=async()=>{throw Error('Region quota unavailable');};
+ const unrestrictedCall=(path:string,method:string,email?:string,body?:object)=>handleApiRequest(new Request('https://bus.test'+path,{method,headers:{...(email?{Authorization:'Bearer '+email}:{}),'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}),unrestricted,{},options);
+ assert.equal((await (await unrestrictedCall('/api/auth/me','GET',conductor)).json()).roles.isConductor,true);
+ assert.equal((await (await unrestrictedCall('/api/auth/me','GET',secondary)).json()).roles.isBoss,true);
+ assert.equal((await unrestrictedCall('/api/bos/overview','GET',secondary)).status,200);
+ assert.equal((await unrestrictedCall('/api/conductor/manifest?routeId='+ur.id,'GET',conductor)).status,200);
+ assert.equal((await unrestrictedCall('/api/conductor/manifest?routeId='+ur.id,'GET',outsider)).status,403);
+ assert.equal((await unrestrictedCall('/api/bos/overview','GET',outsider)).status,403);
+ const unow=Date.now;try{
+ Date.now=()=>Date.parse('2027-01-20T00:00:00+07:00');
+ const trip=ur.schedules.find(s=>s.active)!.time;
+ const req={passengerName:'Uji tanpa daerah',whatsapp:'081234567877',routeId:ur.id,date:'2027-01-20',departureTime:trip,seatNumbers:[1],source:'penumpang'};
+ const res=await unrestrictedCall('/api/bookings','POST',undefined,req);const j=await res.json();assert.equal(res.status,201,JSON.stringify(j));
+ assert.equal((await unrestrictedCall('/api/bookings/check-code','POST',undefined,{code:j.booking.bookingCode})).status,200);
+ assert.equal((await unrestrictedCall('/api/conductor/checkin','POST',conductor,{code:j.booking.bookingCode,action:'pay',paymentMethod:'CASH'})).status,200);
+ assert.equal((await unrestrictedCall('/api/conductor/checkin','POST',conductor,{code:j.booking.bookingCode,action:'checkin'})).status,200);
+ }finally{Date.now=unow;}
+ console.log('PASS: operations independent of region service, assigned fleet isolation and payment');

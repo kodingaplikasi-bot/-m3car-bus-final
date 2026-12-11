@@ -34,6 +34,7 @@ export default function ConductorAuthGate({ children }: ConductorAuthGateProps) 
       }
       setAuthMe(payload);
     } catch (err) {
+      setAuthMe(null);
       setError(
         err instanceof Error
           ? err.message
@@ -145,12 +146,11 @@ export default function ConductorAuthGate({ children }: ConductorAuthGateProps) 
         ) : (
           <div className="space-y-4">
             <p className="text-xs leading-relaxed text-slate-300">
-              Demi keamanan manifest penumpang, petugas kondektur wajib masuk dengan akun Google yang ditugaskan untuk memindai QR tiket dan mengelola kursi perjalanan busnya sendiri.
+              Masuk dengan akun Google yang ditugaskan pada armada bus. Tidak perlu aktivasi daerah atau token. Kelola CEK KODE, pembayaran, dan kursi armada sendiri.
             </p>
             {error && (
-              <p role="alert" className="rounded-xl border border-red-500/40 bg-red-950/60 px-3.5 py-2.5 text-xs text-red-200">
-                {error}
-              </p>
+              <div className="space-y-2"><p role="alert" className="rounded-xl border border-red-500/40 bg-red-950/60 px-3.5 py-2.5 text-xs text-red-200">{error}</p>
+              {token&&<button type="button" onClick={()=>void verifyRole(token)} className="w-full rounded-lg bg-slate-800 p-3 text-xs font-bold text-white">COBA LAGI</button>}</div>
             )}
             <button
               type="button"

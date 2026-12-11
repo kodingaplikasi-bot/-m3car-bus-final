@@ -1057,7 +1057,7 @@ async function requireBoss(
       response: jsonResponse({ error: 'Silakan login menggunakan akun Google Bos Bus yang terdaftar.' }, 401),
     };
   }
-  if (!caller.isAdmin && await store.getSecondaryAdmin(caller.emailLower)) return { ok: false, response: jsonResponse({ error: 'Admin Kedua hanya boleh mengakses dashboard pemasukan.' }, 403) };
+  // Operational BOS authorization depends on the registered owner, not a region.
   const data = await store.readState();
   let matched = data.bosses.find(
     (b) => b.active && b.ownerEmail.toLowerCase() === caller.emailLower,
@@ -1098,7 +1098,7 @@ async function requireConductor(
       ),
     };
   }
-  if (!caller.isAdmin && await store.getSecondaryAdmin(caller.emailLower)) return { ok: false, response: jsonResponse({ error: 'Admin Kedua tidak berhak mengakses operasi kondektur.' }, 403) };
+  // A verified assigned conductor may work regardless of regional registration.
   const data = await store.readState();
   const assignedBuses = data.buses.filter(
     (b) =>
@@ -1171,7 +1171,12 @@ export async function handleApiRequest(
         .filter((r) => caller.isAdmin || assignedBusIds.includes(r.busId))
         .map((r) => r.id);
 
-      const secondaryRole = caller.isAdmin ? null : await store.getSecondaryAdmin(caller.emailLower);
+      // Regional admin lookup is supplementary: an explicitly assigned operational
+      // role must not depend on it. Never grant the regional role on a failed lookup.
+      const secondaryRole = caller.isAdmin ? null : await store.getSecondaryAdmin(caller.emailLower).catch(err => {
+        if (boss || assignedBuses.length) return null;
+        throw err;
+      });
       const payload: AuthMeResponse = {
         authenticated: true,
         uid: caller.uid,
@@ -1180,12 +1185,12 @@ export async function handleApiRequest(
         roles: {
           isAdmin: caller.isAdmin,
           isSecondaryAdmin: caller.emailVerified && secondaryRole?.active === true,
-          isBoss: !secondaryRole && (Boolean(boss) || caller.isAdmin),
-          isConductor: !secondaryRole && (assignedBuses.length > 0 || caller.isAdmin),
+          isBoss: Boolean(boss) || caller.isAdmin,
+          isConductor: assignedBuses.length > 0 || caller.isAdmin,
         },
-        bossId: secondaryRole ? null : (boss?.id ?? (caller.isAdmin ? data.bosses[0]?.id ?? null : null)),
-        assignedBusIds: secondaryRole ? [] : assignedBusIds,
-        assignedRouteIds: secondaryRole ? [] : assignedRouteIds,
+        bossId: boss?.id ?? (caller.isAdmin ? data.bosses[0]?.id ?? null : null),
+        assignedBusIds,
+        assignedRouteIds,
       };
       return jsonResponse(payload);
     }
@@ -1316,7 +1321,6 @@ export async function handleApiRequest(
         }
       }
 
-      if (conductorCaller && !conductorCaller.isAdmin && await store.getSecondaryAdmin(conductorCaller.emailLower)) return jsonResponse({ error: 'Admin Kedua tidak berhak membuat pesanan kondektur.' }, 403);
       type LockOutcome =
         | { ok: false; statusCode: number; error: string; conflict?: number[] }
         | { ok: true; booking: BookingRecord };
@@ -1375,14 +1379,8 @@ export async function handleApiRequest(
         if (!bus || !bus.active) return { ok: false, statusCode: 400, error: 'Armada tidak aktif.' };
         const boss = findBossForBus(data, bus);
         if (!boss || !boss.active) return {ok:false,statusCode:403,error:'Pemilik armada belum aktif.'};
-        // Auto-link only to an active regional account that actually owns this fleet.
-        // Unassigned/inactive regions stay under central administration; never hand
-        // their bookings, wallet or funds to an unrelated regional account.
-        const ownerEmail = (bus.ownerBossEmail || boss.ownerEmail || '').trim().toLowerCase();
-        const ownerRegion = ownerEmail ? await store.getSecondaryAdmin(ownerEmail) : null;
-        const receiverRole = ownerRegion?.active && ownerRegion.regionSlot ? ownerRegion : null;
-        const receiver = receiverRole ? ownerEmail : undefined;
-        if (receiver && availableTokens(await store.getRegionQuota(receiver)) < 1) return { ok: false, statusCode: 409, error: 'Token daerah habis. Hubungi Admin Utama untuk isi ulang.' };
+        // New door bookings are scoped by the actual fleet owner; no region
+        // activation or quota is required. Legacy token reservations are retained.
         if (source === 'kondektur') {
           if (
             conductorCaller &&
@@ -1426,7 +1424,6 @@ export async function handleApiRequest(
         if(!wa || !isValidWhatsapp(whatsappRaw))return {ok:false,statusCode:400,error:'Nomor WhatsApp wajib valid.'};
         const activeUnpaid=data.bookings.filter(b=>!b.archived&&b.paymentStatus==='pending'&&isSeatOccupiedByBooking(b)&&normalizeWhatsapp(b.whatsapp)===wa).reduce((n,b)=>n+b.seatNumbers.length,0);
         if(activeUnpaid+uniqueSeats.length>2)return {ok:false,statusCode:409,error:'Maksimal 2 kursi aktif belum bayar per nomor WhatsApp.'};
-        if(receiver && availableTokens(await store.getRegionQuota(receiver))<uniqueSeats.length)return {ok:false,statusCode:409,error:'Token daerah tidak cukup untuk jumlah kursi.'};
         const departureMs=Date.parse(date+'T'+departureTime+':00+07:00');
         const cutoffMs=departureMs-(source==='penumpang'?15:0)*60000;
         if(!Number.isFinite(cutoffMs)||Date.now()>=cutoffMs)return {ok:false,statusCode:409,error:source==='penumpang'?'Booking online sudah ditutup 15 menit sebelum berangkat. Silakan pesan langsung kepada kenek.':'Bus sudah memasuki waktu keberangkatan.'};
@@ -1540,8 +1537,6 @@ export async function handleApiRequest(
           commissionAmount,
           netBusRevenue,
           totalPrice,
-          secondaryPaymentEmail: receiver,
-          regionSlot: receiverRole?.regionSlot,
           paymentQrLabel: 'Bayar di pintu bus',
           status: 'booked',
           paymentStatus: 'pending',
@@ -2931,7 +2926,8 @@ export async function handleApiRequest(
           const totals = rows.reduce((t, b) => ({ gross: t.gross + b.gross, commission: t.commission + b.commission, net: t.net + b.net }), { gross: 0, commission: 0, net: 0 });
           const q=await store.getRegionQuota(caller.emailLower);
           const checkedBookings = data.bookings.filter(b => !b.archived && b.arrivalRequestedAt &&
-            b.secondaryPaymentEmail?.toLowerCase() === caller.emailLower && b.regionSlot === secondaryRecord!.regionSlot)
+            (b.secondaryPaymentEmail || b.ownerBossEmail || '').trim().toLowerCase() === caller.emailLower &&
+            (!b.regionSlot || b.regionSlot === secondaryRecord!.regionSlot))
             .map(b=>({id:b.id,code:b.bookingCode,passengerName:b.passengerName,route:b.route,seatNumbers:b.seatNumbers,totalPrice:b.totalPrice,date:b.date,departureTime:b.departureTime,paymentStatus:b.paymentStatus,status:b.status}))
             .reverse();
           return jsonResponse({ totals, scope: 'own_region', regionName: secondaryRecord!.regionName, regionSlot: secondaryRecord!.regionSlot, tokens: {remaining:q.remaining,used:q.used,available:availableTokens(q)}, rows: rows.sort((a,b) => b.paidAt.localeCompare(a.paidAt)), checkedBookings });

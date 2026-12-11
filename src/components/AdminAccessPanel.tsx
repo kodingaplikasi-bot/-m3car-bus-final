@@ -39,7 +39,7 @@ export default function AdminAccessPanel({ token, primary, onLogout }: { token: 
       <div className="space-y-4 pt-4">
         {primary && <div className="space-y-2">
           <h2 className="font-semibold">Daftarkan Admin Kedua</h2>
-          <p className="text-xs text-slate-300">Untuk menerima pembayaran, gunakan email Admin Kedua yang sama pada profil pemilik (Bos) armada. Rekening dan QRIS hanya diisi oleh Admin Kedua sendiri.</p>
+          <p className="text-xs text-slate-300">Daerah opsional untuk laporan. Booking dan login kondektur/BOS tidak memerlukan aktivasi daerah atau token. Akses tetap sesuai pemilik atau penugasan armada.</p>
           <form className="flex flex-wrap gap-2" onSubmit={e => { e.preventDefault(); void save('secondary', { email: adminEmail, active: true, regionSlot:Number(regionSlot), regionName }); }}>
             <input className={inputClass} type="email" required placeholder="Email Google Admin Kedua" value={adminEmail} onChange={e => setAdminEmail(e.target.value)} />
             <label className="text-xs">Slot daerah<select className={inputClass} value={regionSlot} onChange={e=>setRegionSlot(e.target.value)}>{Array.from({length:50},(_,i)=><option key={i+1} value={i+1}>{i+1}</option>)}</select></label>
