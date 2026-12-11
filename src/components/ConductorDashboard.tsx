@@ -169,7 +169,7 @@ export default function ConductorDashboard({
   const handleAction = async (b:BookingRecord, action:'pay'|'checkin'|'reject', paymentMethod?:'CASH'|'TRANSFER') => {
     if(!b.bookingCode||busyAction)return;
     if(action==='pay'&&!window.confirm('Pastikan dana '+formatRupiah(b.totalPrice)+' benar-benar diterima melalui '+paymentMethod+'.'))return;
-    if(action==='reject'&&!window.confirm('Tolak booking '+b.bookingCode+'? Kursi akan dilepas dan komisi dikembalikan.'))return;
+    if(action==='reject'&&!window.confirm('Tolak booking '+b.bookingCode+'? Kursi akan tersedia kembali.'))return;
     setBusyAction(true);setNotice(null);
     try{
       const res=await fetch('/api/conductor/checkin',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+token},body:JSON.stringify({code:b.bookingCode,action,paymentMethod})});

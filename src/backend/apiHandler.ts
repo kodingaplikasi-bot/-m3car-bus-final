@@ -193,11 +193,7 @@ function isBookingPaymentSettled(
 function isSeatOccupiedByBooking(b: BookingRecord, nowMs = Date.now()): boolean {
   if (b.archived) return false;
   if (b.paymentStatus === 'failed' || b.paymentStatus === 'cancelled') return false;
-  if (b.paymentStatus === 'pending') {
-    if (!b.paymentHoldExpiresAt) return true;
-    const exp = new Date(b.paymentHoldExpiresAt).getTime();
-    return Number.isFinite(exp) ? exp > nowMs : false;
-  }
+  if (b.paymentStatus === 'pending') return true;
   return true;
 }
 
@@ -265,194 +261,19 @@ function findBossForBus(store: StoreData, bus?: BusUnit, fallbackEmail?: string)
   return undefined;
 }
 
-function adjustBusAndBossBalance(
-  store: StoreData,
-  bus: BusUnit | undefined,
-  boss: BossAccount | undefined,
-  delta: number,
-) {
-  if (bus) {
-    bus.walletBalance = Math.max(0, Math.round((bus.walletBalance ?? 0) + delta));
-  }
-  if (boss) {
-    boss.walletBalance = Math.max(0, Math.round((boss.walletBalance ?? 0) + delta));
-  }
-}
-
-// A door reservation uses prepaid commission funds, not the passenger's cash fare.
-function debitBookingCommission(data: StoreData, booking: BookingRecord, bus: BusUnit, boss: BossAccount) {
-  const amount = Math.max(0, Math.round(booking.commissionAmount ?? 0));
-  if (booking.commissionDebit) return;
-  const before = Math.round(bus.walletBalance ?? 0);
-  if (before < amount || Math.round(boss.walletBalance ?? 0) < amount) {
-    throw new RegionQuotaError('Saldo komisi armada tidak cukup. Isi saldo terverifikasi dahulu.');
-  }
-  booking.commissionDebit = { amount, busId: bus.id, bossId: boss.id, ownerEmail: boss.ownerEmail };
-  if (!amount) return;
-  adjustBusAndBossBalance(data, bus, boss, -amount);
-  appendWalletTx(data, {
-    id: 'COM-' + booking.id, busId: bus.id, busName: bus.name,
-    bossId: boss.id, ownerEmail: boss.ownerEmail, type: 'commission_deduction',
-    direction: 'debit', amount, balanceBefore: before, balanceAfter: before - amount,
-    referenceId: booking.id, description: 'Potongan komisi booking ' + booking.bookingCode,
-    actor: 'Sistem Otomatis', createdAt: new Date().toISOString(),
-  });
-}
-
-function refundCancelledCommissions(data: StoreData) {
-  for (const order of data.bookings) {
-    const debit = order.commissionDebit;
-    if (!debit || debit.refunded || order.walletCredited ||
-        (order.paymentStatus !== 'cancelled' && order.paymentStatus !== 'failed')) continue;
-    const boss = data.bosses.find(b => b.id === debit.bossId && b.ownerEmail.toLowerCase() === debit.ownerEmail.toLowerCase());
-    if (!boss) throw new RegionQuotaError('Pemilik saldo asli tidak ditemukan; pengembalian komisi perlu rekonsiliasi.');
-    const bus = data.buses.find(b => b.id === debit.busId && b.ownerBossId === debit.bossId && (b.ownerBossEmail || '').toLowerCase() === debit.ownerEmail.toLowerCase());
-    const before = Math.round(bus?.walletBalance ?? boss.walletBalance ?? 0);
-    const amount = debit.amount;
-    debit.refunded = true;
-    if (!amount) continue;
-    adjustBusAndBossBalance(data, bus, boss, amount);
-    appendWalletTx(data, {
-      id: 'REF-' + order.id, busId: bus?.id ?? null, busName: order.busName,
-      bossId: boss.id, ownerEmail: debit.ownerEmail, type: 'commission_refund',
-      direction: 'credit', amount, balanceBefore: before, balanceAfter: before + amount,
-      referenceId: order.id, description: 'Pengembalian komisi booking batal/hangus ' + order.bookingCode,
-      actor: 'Sistem Otomatis', createdAt: new Date().toISOString(),
-    });
-  }
-}
-
+// Payment is a ticket record only; no prepaid balance, wallet credit or debit.
 async function settleOrderAsPaid(
-  store: StoreData,
-  order: BookingRecord,
-  verifiedBy: string,
-  opts?: { gatewayTransactionId?: string; gatewayStatus?: string; keepRecoveredStatus?: boolean },
-): Promise<string> {
-  const code = order.bookingCode || issueUniqueBookingCode(store, order.date);
-  order.bookingCode = code;
-  order.qrToken = order.doorPayment ? null : await generateQrToken({
-    id: code,
-    routeId: order.routeId,
-    route: order.route,
-    date: order.date,
-    departureTime: order.departureTime,
-    seatNumbers: order.seatNumbers,
-    passengerName: order.passengerName,
-  });
-  order.paymentStatus = opts?.keepRecoveredStatus ? 'recovered' : 'paid';
-  order.paymentVerifiedAt = order.paymentVerifiedAt || new Date().toISOString();
-  order.paymentVerifiedBy = verifiedBy;
-  order.paymentFailureReason = undefined;
-  if (opts?.gatewayTransactionId) order.gatewayTransactionId = opts.gatewayTransactionId;
-  if (opts?.gatewayStatus) order.gatewayStatus = opts.gatewayStatus;
-
-  // New door bookings already debit commission at reservation. Cash/transfer is
-  // collected at the bus, so never add its gross fare to the prepaid wallet.
-  if (order.doorPayment && order.commissionDebit) {
-    if (order.commissionDebit.refunded) throw new RegionQuotaError('Booking sudah hangus; pesan ulang.');
-    order.walletCredited = true;
-    return code;
-  }
-
-  // Legacy / online payment settlement remains unchanged.
-  if (!order.walletCredited) {
-    order.walletCredited = true;
-    const bus = store.buses.find((b) => b.id === order.busId);
-    const boss = findBossForBus(store, bus, order.ownerBossEmail);
-    const gross = Math.max(0, Math.round(order.totalPrice));
-    const comm = Math.max(0, Math.round(order.commissionAmount ?? 0));
-    const net = Math.max(0, Math.round(order.netBusRevenue ?? gross - comm));
-    const nowIso = new Date().toISOString();
-    const beforeBal = Math.max(0, Math.round(bus?.walletBalance ?? boss?.walletBalance ?? 0));
-    const afterGrossBal = beforeBal + gross;
-    const afterNetBal = Math.max(0, beforeBal + net);
-
-    if (gross > 0) {
-      appendWalletTx(store, {
-        id: `WTX-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`,
-        busId: bus?.id ?? order.busId ?? null,
-        busName: bus?.name ?? order.busName,
-        bossId: boss?.id ?? '',
-        ownerEmail: boss?.ownerEmail ?? order.ownerBossEmail ?? CENTRAL_ADMIN_EMAIL,
-        type: 'ticket_credit',
-        direction: 'credit',
-        amount: gross,
-        balanceBefore: beforeBal,
-        balanceAfter: afterGrossBal,
-        referenceId: order.id,
-        description: `Pemasukan tiket ${code} (${order.seatNumbers.length} kursi · ${order.route})`,
-        actor: verifiedBy,
-        createdAt: nowIso,
-      });
-    }
-
-    if (comm > 0) {
-      appendWalletTx(store, {
-        id: `WTX-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`,
-        busId: bus?.id ?? order.busId ?? null,
-        busName: bus?.name ?? order.busName,
-        bossId: boss?.id ?? '',
-        ownerEmail: boss?.ownerEmail ?? order.ownerBossEmail ?? CENTRAL_ADMIN_EMAIL,
-        type: 'commission_deduction',
-        direction: 'debit',
-        amount: comm,
-        balanceBefore: afterGrossBal,
-        balanceAfter: afterNetBal,
-        referenceId: order.id,
-        description: `Potongan komisi M3CAR untuk tiket ${code}`,
-        actor: verifiedBy,
-        createdAt: nowIso,
-      });
-    }
-
-    adjustBusAndBossBalance(store, bus, boss, net);
-  }
-
+  store: StoreData, order: BookingRecord, verifiedBy: string,
+  opts?: {gatewayTransactionId?:string;gatewayStatus?:string;keepRecoveredStatus?:boolean},
+):Promise<string>{
+  const code=order.bookingCode||issueUniqueBookingCode(store,order.date);
+  order.bookingCode=code;order.qrToken=null;
+  order.paymentStatus=opts?.keepRecoveredStatus?'recovered':'paid';
+  order.paymentVerifiedAt=order.paymentVerifiedAt||new Date().toISOString();
+  order.paymentVerifiedBy=verifiedBy;order.paymentFailureReason=undefined;
+  if(opts?.gatewayTransactionId)order.gatewayTransactionId=opts.gatewayTransactionId;
+  if(opts?.gatewayStatus)order.gatewayStatus=opts.gatewayStatus;
   return code;
-}
-
-function settleTopupAsPaid(
-  store: StoreData,
-  topup: BossTopupRecord,
-  verifiedBy: string,
-  opts?: { gatewayTransactionId?: string; gatewayStatus?: string },
-): boolean {
-  const alreadyCredited = Boolean(topup.walletCredited);
-  topup.status = 'paid';
-  topup.verifiedAt = topup.verifiedAt || new Date().toISOString();
-  topup.verifiedBy = verifiedBy;
-  topup.failureReason = undefined;
-  if (opts?.gatewayTransactionId) topup.gatewayTransactionId = opts.gatewayTransactionId;
-  if (opts?.gatewayStatus) topup.gatewayStatus = opts.gatewayStatus;
-
-  if (alreadyCredited) return false;
-  topup.walletCredited = true;
-
-  const boss = store.bosses.find((b) => b.id === topup.bossId);
-  const bus = topup.busId ? store.buses.find((b) => b.id === topup.busId) : undefined;
-  const beforeBal = Math.max(0, Math.round(bus?.walletBalance ?? boss?.walletBalance ?? 0));
-  const afterBal = beforeBal + topup.amount;
-
-  adjustBusAndBossBalance(store, bus, boss, topup.amount);
-
-  appendWalletTx(store, {
-    id: `WTX-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`,
-    busId: bus?.id ?? topup.busId ?? null,
-    busName: bus?.name ?? topup.busName ?? 'Dompet Bos Utama',
-    bossId: topup.bossId,
-    ownerEmail: topup.ownerEmail,
-    type: 'topup',
-    direction: 'credit',
-    amount: topup.amount,
-    balanceBefore: beforeBal,
-    balanceAfter: afterBal,
-    referenceId: topup.id,
-    description: `Top-up saldo terverifikasi via ${topup.method}${topup.note ? ` (${topup.note})` : ''}`,
-    actor: verifiedBy,
-    createdAt: new Date().toISOString(),
-  });
-
-  return true;
 }
 
 function markOrderUnpaidInvalid(
@@ -785,7 +606,7 @@ function buildAdminOverview(store: StoreData, env: AppEnv): AdminOverviewRespons
       bossName: boss.name,
       ownerEmail: boss.ownerEmail,
       companyLabel: boss.companyLabel,
-      walletBalance: boss.walletBalance ?? 0,
+      walletBalance:0,
       active: boss.active,
       busCount: bossBusIds.size,
       bookingCount: bossBookings.length,
@@ -814,10 +635,7 @@ function buildAdminOverview(store: StoreData, env: AppEnv): AdminOverviewRespons
     bosses: store.bosses,
     bossSummaries,
     drivers: store.drivers,
-    bossTopups: store.bossTopups.slice(0, 100),
-    walletTransactions: store.walletTransactions.slice(0, 200),
-    paymentQrHistory: store.paymentQrHistory,
-    activePaymentQr: getActivePaymentQr(store),
+    bossTopups: [],walletTransactions: [],paymentQrHistory: [],activePaymentQr:null,
     generalSettings: store.generalSettings,
     seatBlocks: store.seatBlocks,
     auditLogs: store.auditLogs,
@@ -875,16 +693,6 @@ function buildBosOverview(store: StoreData, boss: BossAccount, env: AppEnv): Bos
   const ownedDrivers = store.drivers.filter(
     (d) => d.ownerBossId === boss.id || ownedBusIds.has(d.busId),
   );
-  const ownedTopups = store.bossTopups
-    .filter((t) => t.bossId === boss.id)
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .map(sanitizeBossTopup);
-
-  const ownedWalletTx = store.walletTransactions
-    .filter((wt) => wt.bossId === boss.id || (wt.busId && ownedBusIds.has(wt.busId)))
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-    .slice(0, 100);
-
   const grossRevenue = allSettledBookingsForStats.reduce((sum, b) => sum + b.totalPrice, 0);
   const commissionTotal = allSettledBookingsForStats.reduce(
     (sum, b) => sum + (b.commissionAmount ?? 0),
@@ -894,32 +702,18 @@ function buildBosOverview(store: StoreData, boss: BossAccount, env: AppEnv): Bos
     (sum, b) => sum + (b.netBusRevenue ?? b.totalPrice - (b.commissionAmount ?? 0)),
     0,
   );
-  const busWalletTotal = ownedBuses.reduce((sum, b) => sum + Math.max(0, b.walletBalance ?? 0), 0);
-  const activeQr = getActivePaymentQr(store);
-
   return {
     boss,
     buses: ownedBuses,
     drivers: ownedDrivers,
-    topups: ownedTopups,
-    walletTransactions: ownedWalletTx,
-    bookings: ownedBookings,
-    activePaymentQr: activeQr
-      ? {
-          id: activeQr.id,
-          label: activeQr.label,
-          qrPayload: activeQr.qrPayload,
-          activatedAt: activeQr.activatedAt,
-        }
-      : null,
+    topups: [],walletTransactions: [],bookings: ownedBookings,activePaymentQr:null,
     paymentGateway: {
       midtransConfigured: Boolean(getMidtransServerKey(env)),
       midtransMode: isMidtransProduction(env) ? 'production' : 'sandbox',
       hasClientKey: Boolean(getMidtransClientKey(env)),
     },
     totals: {
-      walletBalance: boss.walletBalance ?? 0,
-      busWalletTotal,
+      walletBalance:0,busWalletTotal:0,
       grossRevenue,
       commissionTotal,
       netEarnings,
@@ -980,9 +774,9 @@ export async function expireOneBookingCode(store:StoreAdapter,code:string):Promi
     if(!Number.isFinite(expiry)||Date.now()<expiry)return;
     b.paymentStatus='cancelled';b.qrToken=null;b.status='booked';
     b.paymentFailureReason='Booking hangus: batas kedatangan/pembayaran terlewati.';
-    refundCancelledCommissions(data);
-    appendAudit(data,'Sistem Otomatis','transaksi','ORDER_KADALUARSA_OTOMATIS',`Kode ${code}; kursi dilepas dan komisi dikembalikan jika ada.`);
-    await store.saveBookingActionState(data,{bookingCode:code,eventType:'booking_cancelled',routeId:b.routeId,date:b.date,departureTime:b.departureTime},'release');
+
+    b.paymentVerifiedBy='Sistem Otomatis';b.paymentVerifiedAt=new Date().toISOString();
+    await store.saveBookingActionState(data,{bookingCode:code,eventType:'booking_cancelled',routeId:b.routeId,date:b.date,departureTime:b.departureTime});
   });
 }
 
@@ -992,19 +786,12 @@ export async function sweepExpiredPendingHolds(store: StoreAdapter, data: StoreD
   );
   const changed = expirePendingBookings(data);
   if (!changed) return false;
-  refundCancelledCommissions(data);
+
 
   const expiredList = data.bookings.filter(
     (b) => beforePendingIds.has(b.id) && b.paymentStatus === 'cancelled',
   );
   for (const b of expiredList) {
-    await store.releaseSeatLocks({
-      routeId: b.routeId,
-      date: b.date,
-      departureTime: b.departureTime,
-      seatNumbers: b.seatNumbers,
-      orderId: b.id,
-    });
   }
   if (expiredList.length > 0) {
     appendAudit(
@@ -1024,7 +811,7 @@ async function saveWithSync(
   syncMeta?: SyncBroadcastMeta,
   deletedDocs?: Array<{ collection: string; id: string }>,
 ) {
-  refundCancelledCommissions(data);
+
   await store.saveState(data, { syncMeta, deletedDocs });
 }
 
@@ -1147,6 +934,9 @@ export async function handleApiRequest(
   const method = request.method.toUpperCase();
 
   try {
+    // Retired balance endpoints: do not allow old clients to write financial records.
+    if(/^\/api\/(?:bos\/(?:topup(?:s|\-bank)?|wallet-deduct)|admin\/(?:topups|topup-bank|payment-qr))(?:\/|$)/.test(path)||/\/wallet-adjust$/.test(path))
+      return jsonResponse({error:'Fitur ini telah dihentikan di M3CAR BUS.'},410);
     // 1. Health & Identity
     if (method === 'GET' && path === '/api/health') {
       return jsonResponse({
@@ -1487,32 +1277,11 @@ export async function handleApiRequest(
         const totalPrice = uniqueSeats.length * fare.pricePerSeat;
         const commissionAmount = uniqueSeats.length * fare.commissionPerSeat;
         const netBusRevenue = totalPrice - commissionAmount;
-        if ((bus.walletBalance ?? 0) < commissionAmount || (boss.walletBalance ?? 0) < commissionAmount) return {ok:false,statusCode:409,error:'Saldo komisi armada tidak cukup. Isi saldo terverifikasi dahulu.'};
         const now = new Date();
         const holdExpiresAt = new Date(cutoffMs).toISOString();
         const prefix=(bus.vehicleCode||bus.id).toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,32)||'BUS';
         const usedCodes=new Set(data.bookings.map(b=>b.bookingCode));
         let reservationCode=''; do {reservationCode='M3C-'+prefix+'-'+randomHex(5).toUpperCase();}while(usedCodes.has(reservationCode));
-
-        // Acquire atomic seat lock across all Cloudflare workers / isolates
-        const lockRes = await store.acquireSeatLocks({
-          routeId: route.id,
-          date,
-          departureTime,
-          seatNumbers: uniqueSeats,
-          orderId,
-          holdExpiresAt,
-          nowMs: now.getTime(),
-        });
-
-        if (!lockRes.ok) {
-          return {
-            ok: false,
-            statusCode: 409,
-            error: `Kursi ${lockRes.conflictedSeats.map((n) => String(n).padStart(2, '0')).join(', ')} baru saja dikunci oleh pelanggan lain.`,
-            conflict: lockRes.conflictedSeats,
-          };
-        }
 
         const booking: BookingRecord = {
           id: orderId,
@@ -1548,7 +1317,6 @@ export async function handleApiRequest(
           status: 'booked',
           paymentStatus: 'pending',
           paymentHoldExpiresAt: holdExpiresAt,
-          walletCredited: false,
           archived: false,
           recoveryHistory: [],
           source,
@@ -1556,7 +1324,6 @@ export async function handleApiRequest(
         };
 
         try {
-          debitBookingCommission(data, booking, bus, boss);
           data.bookings.push(booking);
           appendAudit(
             data,
@@ -1572,13 +1339,6 @@ export async function handleApiRequest(
             departureTime: booking.departureTime,
           });
         } catch (err) {
-          await store.releaseSeatLocks({
-            routeId: booking.routeId,
-            date: booking.date,
-            departureTime: booking.departureTime,
-            seatNumbers: booking.seatNumbers,
-            orderId: booking.id,
-          });
           throw err;
         }
 
@@ -1594,565 +1354,15 @@ export async function handleApiRequest(
       return jsonResponse({ booking: result.booking }, 201);
     }
 
-    // 3. Payment Endpoints (Bookings)
-    const snapMatch = /^\/api\/payments\/([^/]+)\/midtrans-snap$/.exec(path);
-    if (method === 'POST' && snapMatch) {
-      const serverKey = getMidtransServerKey(env);
-      if (!serverKey) {
-        return jsonResponse(
-          {
-            error:
-              'Midtrans Gateway belum aktif karena MIDTRANS_SERVER_KEY belum dikonfigurasi pada Secrets server. Gunakan QRIS + bukti pembayaran atau hubungi Administrator.',
-          },
-          503,
-        );
-      }
-
-      const targetId = decodeURIComponent(snapMatch[1]).trim().toUpperCase();
-      if (!targetId) return jsonResponse({ error: 'ID pesanan wajib diisi.' }, 400);
-
-      const preCheck = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; order: BookingRecord }
-      >(async () => {
-        const data = await store.readState();
-        const order = data.bookings.find((b) => !b.archived && b.id.toUpperCase() === targetId);
-        if (!order) return { ok: false, status: 404, error: 'Pesanan tidak ditemukan.' };
-        if (order.paymentStatus === 'paid' || order.paymentStatus === 'recovered') {
-          return { ok: false, status: 409, error: 'Pesanan ini sudah lunas (PAID).' };
-        }
-        if (order.paymentStatus !== 'pending') {
-          return {
-            ok: false,
-            status: 400,
-            error: `Pesanan berstatus ${order.paymentStatus.toUpperCase()} dan tidak dapat diproses ulang.`,
-          };
-        }
-        return { ok: true, order: { ...order } };
-      });
-
-      if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
-
-      const order = preCheck.order;
-      if (order.doorPayment || order.secondaryPayment) return jsonResponse({ error: 'Pembayaran online tidak tersedia untuk pesanan ini.' }, 409);
-      const snapScriptUrl = `${getMidtransSnapBaseUrl(env)}/snap/snap.js`;
-      const clientKey = getMidtransClientKey(env) || null;
-      const mode: 'sandbox' | 'production' = isMidtransProduction(env) ? 'production' : 'sandbox';
-
-      if (order.gatewaySnapToken && order.gatewayRedirectUrl) {
-        return jsonResponse({
-          ok: true,
-          snapToken: order.gatewaySnapToken,
-          redirectUrl: order.gatewayRedirectUrl,
-          clientKey,
-          snapScriptUrl,
-          mode,
-          booking: sanitizePublicBooking(order),
-        });
-      }
-
-      const holdMs = order.paymentHoldExpiresAt
-        ? Math.max(60_000, new Date(order.paymentHoldExpiresAt).getTime() - Date.now())
-        : PAYMENT_HOLD_MINUTES * 60_000;
-      const durationMinutes = Math.max(
-        1,
-        Math.min(PAYMENT_HOLD_MINUTES, Math.ceil(holdMs / 60_000)),
-      );
-      const authHeader = stringToBase64(`${serverKey}:`);
-      const appUrlRaw = (env.APP_URL || '').trim();
-      const validCallbackUrl =
-        appUrlRaw.startsWith('https://') || appUrlRaw.startsWith('http://') ? appUrlRaw : undefined;
-
-      const snapPayload: Record<string, unknown> = {
-        transaction_details: {
-          order_id: order.id,
-          gross_amount: order.totalPrice,
-        },
-        item_details: [
-          {
-            id: order.routeId.slice(0, 48),
-            price: order.pricePerSeat,
-            quantity: order.seatNumbers.length,
-            name: `${order.route} (${order.date} ${order.departureTime})`.slice(0, 50),
-          },
-        ],
-        customer_details: {
-          first_name: order.passengerName.slice(0, 50),
-          phone: order.whatsapp.slice(0, 20),
-        },
-        credit_card: { secure: true },
-        expiry: { unit: 'minutes', duration: durationMinutes },
-      };
-      if (validCallbackUrl) {
-        snapPayload.callbacks = { finish: validCallbackUrl };
-      }
-
-      const snapRes = await fetch(`${getMidtransSnapBaseUrl(env)}/snap/v1/transactions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          Authorization: `Basic ${authHeader}`,
-        },
-        body: JSON.stringify(snapPayload),
-      });
-
-      const snapData = (await snapRes.json().catch(() => ({}))) as {
-        token?: string;
-        redirect_url?: string;
-        error_messages?: string[];
-      };
-
-      if (!snapRes.ok || !snapData.token || !snapData.redirect_url) {
-        return jsonResponse(
-          {
-            error:
-              'Gagal membuat sesi pembayaran Midtrans. Periksa konfigurasi Midtrans Server Key & mode Sandbox/Production.',
-          },
-          502,
-        );
-      }
-
-      const updated = await store.withLock<BookingRecord | null>(async () => {
-        const data = await store.readState();
-        const target = data.bookings.find((b) => b.id === order.id);
-        if (!target || target.paymentStatus !== 'pending') return target ? { ...target } : null;
-        target.gatewaySnapToken = snapData.token;
-        target.gatewayRedirectUrl = snapData.redirect_url;
-        target.gatewayStatus = 'snap_created';
-        appendAudit(
-          data,
-          target.passengerName,
-          'transaksi',
-          'MIDTRANS_SNAP_DIBUAT',
-          `Sesi Midtrans ${mode.toUpperCase()} dibuat untuk order ${target.id} (Rp${target.totalPrice.toLocaleString('id-ID')}).`,
-        );
-        await saveWithSync(store, data, { eventType: 'payment_updated', routeId: target.routeId });
-        return sanitizePublicBooking(target);
-      });
-
-      return jsonResponse({
-        ok: true,
-        snapToken: snapData.token,
-        redirectUrl: snapData.redirect_url,
-        clientKey,
-        snapScriptUrl,
-        mode,
-        booking: updated ?? sanitizePublicBooking(order),
-      });
+    // Door payments only. Legacy status by ID is read-only.
+    const payStatusMatch=/^\/api\/payments\/([^/]+)\/status$/.exec(path);
+    if(method==='GET'&&payStatusMatch){
+      const id=decodeURIComponent(payStatusMatch[1]).trim().toUpperCase();
+      const order=id.startsWith('M3C-')?await store.readBookingByCode(id):(await store.readState()).bookings.find(b=>!b.archived&&(b.id.toUpperCase()===id||b.txId.toUpperCase()===id));
+      return order?jsonResponse({booking:sanitizePublicBooking(order),gatewayConfigured:false}):jsonResponse({error:'Booking tidak ditemukan.'},404);
     }
+    if(path.startsWith('/api/payments/'))return jsonResponse({error:'Pembayaran hanya CASH / TRANSFER oleh kondektur.'},410);
 
-    const payStatusMatch = /^\/api\/payments\/([^/]+)\/status$/.exec(path);
-    if (method === 'GET' && payStatusMatch) {
-      const targetId = decodeURIComponent(payStatusMatch[1]).trim().toUpperCase();
-      if (!targetId) return jsonResponse({ error: 'ID pesanan wajib diisi.' }, 400);
-
-      const preCheck = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; booking: BookingRecord }
-      >(async () => {
-        const data = await store.readState();
-        const swept = await sweepExpiredPendingHolds(store, data);
-        if (swept) {
-          await saveWithSync(store, data, { eventType: 'booking_cancelled' });
-        }
-        const order = data.bookings.find(
-          (b) =>
-            !b.archived &&
-            (b.id.toUpperCase() === targetId ||
-              b.txId.toUpperCase() === targetId ||
-              (b.bookingCode && b.bookingCode.toUpperCase() === targetId)),
-        );
-        if (!order) return { ok: false, status: 404, error: 'Pesanan pembayaran tidak ditemukan.' };
-        return { ok: true, booking: { ...order } };
-      });
-
-      if (!preCheck.ok) return jsonResponse({ error: preCheck.error }, preCheck.status);
-
-      const serverKey = getMidtransServerKey(env);
-      if (serverKey && !preCheck.booking.doorPayment && !preCheck.booking.secondaryPayment && preCheck.booking.paymentStatus === 'pending') {
-        try {
-          const authHeader = stringToBase64(`${serverKey}:`);
-          const gwRes = await fetch(
-            `${getMidtransApiBaseUrl(env)}/v2/${encodeURIComponent(preCheck.booking.id)}/status`,
-            {
-              headers: {
-                Accept: 'application/json',
-                Authorization: `Basic ${authHeader}`,
-              },
-            },
-          );
-          if (gwRes.ok) {
-            const gwData = (await gwRes.json()) as {
-              transaction_status?: string;
-              fraud_status?: string;
-              gross_amount?: string;
-              transaction_id?: string;
-            };
-            const txStatus = (gwData.transaction_status || '').toLowerCase();
-            const fraudOk = !gwData.fraud_status || gwData.fraud_status === 'accept';
-            const grossAmt = Math.round(Number(gwData.gross_amount || 0));
-
-            const updated = await store.withLock<BookingRecord | null>(async () => {
-              const data = await store.readState();
-              const order = data.bookings.find((b) => b.id === preCheck.booking.id);
-              if (!order || order.paymentStatus !== 'pending') return order ? { ...order } : null;
-
-              if (
-                (txStatus === 'settlement' || (txStatus === 'capture' && fraudOk)) &&
-                grossAmt === order.totalPrice
-              ) {
-                const issuedCode = await settleOrderAsPaid(data, order, 'Midtrans Gateway API', {
-                  gatewayTransactionId: gwData.transaction_id,
-                  gatewayStatus: txStatus,
-                });
-                await store.markSeatLocksPaid({
-                  routeId: order.routeId,
-                  date: order.date,
-                  departureTime: order.departureTime,
-                  seatNumbers: order.seatNumbers,
-                  orderId: order.id,
-                });
-                appendAudit(
-                  data,
-                  'Midtrans Gateway API',
-                  'transaksi',
-                  'PEMBAYARAN_PAID_GATEWAY',
-                  `Pembayaran ${order.id} diverifikasi PAID via Midtrans API -> Kode Booking ${issuedCode} diterbitkan.`,
-                );
-                await saveWithSync(store, data, {
-                  eventType: 'payment_updated',
-                  routeId: order.routeId,
-                  date: order.date,
-                  departureTime: order.departureTime,
-                });
-              } else if (
-                txStatus === 'deny' ||
-                txStatus === 'cancel' ||
-                txStatus === 'expire' ||
-                txStatus === 'failure'
-              ) {
-                markOrderUnpaidInvalid(
-                  order,
-                  txStatus === 'cancel' || txStatus === 'expire' ? 'cancelled' : 'failed',
-                  `Status gateway Midtrans: ${txStatus.toUpperCase()}`,
-                  'Midtrans Gateway API',
-                  txStatus,
-                );
-                await store.releaseSeatLocks({
-                  routeId: order.routeId,
-                  date: order.date,
-                  departureTime: order.departureTime,
-                  seatNumbers: order.seatNumbers,
-                  orderId: order.id,
-                });
-                appendAudit(
-                  data,
-                  'Midtrans Gateway API',
-                  'transaksi',
-                  'PEMBAYARAN_GAGAL_GATEWAY',
-                  `Pesanan ${order.id} berstatus ${order.paymentStatus.toUpperCase()} dari Midtrans API (kursi dilepas, kode booking tidak terbit).`,
-                );
-                await saveWithSync(store, data, {
-                  eventType: 'booking_cancelled',
-                  routeId: order.routeId,
-                  date: order.date,
-                  departureTime: order.departureTime,
-                });
-              } else if (txStatus === 'pending') {
-                order.gatewayStatus = 'pending';
-                if (gwData.transaction_id) order.gatewayTransactionId = gwData.transaction_id;
-                await saveWithSync(store, data);
-              }
-              return { ...order };
-            });
-
-            if (updated) {
-              return jsonResponse({
-                booking: sanitizePublicBooking(updated),
-                gatewayConfigured: true,
-                gatewayMode: isMidtransProduction(env) ? 'production' : 'sandbox',
-              });
-            }
-          }
-        } catch {
-          // Ignore transient gateway polling error
-        }
-      }
-
-      return jsonResponse({
-        booking: sanitizePublicBooking(preCheck.booking),
-        gatewayConfigured: Boolean(serverKey),
-        gatewayMode: isMidtransProduction(env) ? 'production' : 'sandbox',
-      });
-    }
-
-    const submitProofMatch = /^\/api\/payments\/([^/]+)\/submit-proof$/.exec(path);
-    if (method === 'POST' && submitProofMatch) {
-      return jsonResponse({error:'M3CAR BUS hanya menerima pembayaran di pintu bus. Upload bukti tidak tersedia.'},410);
-    }
-    const cancelPayMatch = /^\/api\/payments\/([^/]+)\/cancel$/.exec(path);
-    if (method === 'POST' && cancelPayMatch) {
-      const targetId = decodeURIComponent(cancelPayMatch[1]).trim().toUpperCase();
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; booking: BookingRecord }
-      >(async () => {
-        const data = await store.readState();
-        const order = data.bookings.find((b) => !b.archived && b.id.toUpperCase() === targetId);
-        if (!order) return { ok: false, status: 404, error: 'Pesanan tidak ditemukan.' };
-        if (order.paymentStatus === 'paid' || order.paymentStatus === 'recovered') {
-          return {
-            ok: false,
-            status: 400,
-            error: 'Pesanan yang sudah dibayar (PAID) tidak dapat dibatalkan oleh pelanggan.',
-          };
-        }
-        markOrderUnpaidInvalid(
-          order,
-          'cancelled',
-          'Dibatalkan oleh pelanggan sebelum pembayaran terverifikasi.',
-          order.passengerName,
-          'cancel',
-        );
-        await store.releaseSeatLocks({
-          routeId: order.routeId,
-          date: order.date,
-          departureTime: order.departureTime,
-          seatNumbers: order.seatNumbers,
-          orderId: order.id,
-        });
-        appendAudit(
-          data,
-          order.passengerName,
-          'transaksi',
-          'BATAL_ORDER_PENDING',
-          `Order ${order.id} dibatalkan sebelum PAID; kursi dilepas dan tidak ada kode booking yang diterbitkan.`,
-        );
-        await saveWithSync(store, data, {
-          eventType: 'booking_cancelled',
-          routeId: order.routeId,
-          date: order.date,
-          departureTime: order.departureTime,
-        });
-        return { ok: true, booking: sanitizePublicBooking(order) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-
-      const serverKey = getMidtransServerKey(env);
-      if (serverKey && (outcome.booking.gatewaySnapToken || outcome.booking.gatewayTransactionId)) {
-        try {
-          const authHeader = stringToBase64(`${serverKey}:`);
-          await fetch(
-            `${getMidtransApiBaseUrl(env)}/v2/${encodeURIComponent(outcome.booking.id)}/cancel`,
-            {
-              method: 'POST',
-              headers: { Accept: 'application/json', Authorization: `Basic ${authHeader}` },
-            },
-          );
-        } catch {
-          // Best effort
-        }
-      }
-      return jsonResponse({ ok: true, booking: outcome.booking });
-    }
-
-    // 4. Server-to-Server Payment Webhook (Handles BOTH Bookings ORD-... and Boss Topups TOP-...)
-    if (method === 'POST' && path === '/api/payments/webhook') {
-      const body = await parseJsonBody(request);
-      const orderId = String(body.order_id || body.orderId || '').trim().toUpperCase();
-      const rawStatus = String(body.transaction_status || body.status || '').trim().toLowerCase();
-      const grossAmountRaw = String(body.gross_amount ?? body.grossAmount ?? '').trim();
-      const statusCode = String(body.status_code ?? '200').trim();
-      const midtransSig = typeof body.signature_key === 'string' ? body.signature_key.trim() : '';
-      const hmacSigHeader = (
-        request.headers.get('x-m3car-signature') ||
-        request.headers.get('X-M3CAR-Signature') ||
-        request.headers.get('x-webhook-signature') ||
-        request.headers.get('X-Webhook-Signature') ||
-        ''
-      ).trim();
-
-      if (!orderId || !rawStatus) {
-        return jsonResponse({ error: 'Payload webhook tidak lengkap.' }, 400);
-      }
-
-      const midtransServerKey = getMidtransServerKey(env);
-      const webhookSecret = getPaymentWebhookSecret(env);
-
-      if (!midtransServerKey && !webhookSecret) {
-        return jsonResponse(
-          {
-            error:
-              'Konfigurasi webhook pembayaran belum diatur (MIDTRANS_SERVER_KEY atau PAYMENT_WEBHOOK_SECRET masih kosong).',
-          },
-          503,
-        );
-      }
-
-      let signatureVerified = false;
-      let verifierLabel = 'Payment Gateway Webhook';
-
-      if (midtransSig) {
-        if (!midtransServerKey) {
-          return jsonResponse({ error: 'MIDTRANS_SERVER_KEY belum diatur di server.' }, 503);
-        }
-        const expectedMidtrans = await sha512Hex(
-          `${orderId}${statusCode}${grossAmountRaw}${midtransServerKey}`,
-        );
-        signatureVerified = timingSafeHexEqual(midtransSig, expectedMidtrans);
-        verifierLabel = 'Midtrans Webhook';
-      } else if (hmacSigHeader) {
-        if (!webhookSecret) {
-          return jsonResponse({ error: 'PAYMENT_WEBHOOK_SECRET belum diatur di server.' }, 503);
-        }
-        const expectedHmac = await hmacSha256Hex(
-          webhookSecret,
-          `${orderId}|${rawStatus}|${grossAmountRaw}`,
-        );
-        signatureVerified = timingSafeHexEqual(hmacSigHeader, expectedHmac);
-        verifierLabel = 'Signed Payment Webhook';
-      }
-
-      if (!signatureVerified) {
-        return jsonResponse(
-          { error: 'Tanda tangan webhook pembayaran tidak valid atau tidak terotorisasi.' },
-          401,
-        );
-      }
-
-      const fraudStatus = String(body.fraud_status || 'accept').toLowerCase();
-      const isSuccess =
-        rawStatus === 'paid' ||
-        rawStatus === 'settlement' ||
-        (rawStatus === 'capture' && fraudStatus === 'accept');
-      const isCancelled = rawStatus === 'cancel' || rawStatus === 'cancelled' || rawStatus === 'expire';
-      const isFailed = rawStatus === 'deny' || rawStatus === 'failure' || rawStatus === 'failed';
-      const grossAmountNum = Math.round(Number(grossAmountRaw) || 0);
-
-      // Handle Boss Top-up Webhook
-      if (orderId.startsWith('TOP-')) {
-        const topupOutcome = await store.withLock<
-          { ok: false; status: number; error: string } | { ok: true; topup: BossTopupRecord }
-        >(async () => {
-          const data = await store.readState();
-          const topup = data.bossTopups.find((t) => t.id.toUpperCase() === orderId);
-          if (!topup) return { ok: false, status: 404, error: 'Order top-up tidak ditemukan.' };
-          if (grossAmountNum !== topup.amount) {
-            return {
-              ok: false,
-              status: 400,
-              error: `Nominal webhook (${grossAmountNum}) tidak sesuai nominal top-up (${topup.amount}).`,
-            };
-          }
-
-          if (isSuccess) {
-            // Gateway confirmation is evidence only; only Admin Pusat may credit a BOS wallet.
-            topup.gatewayTransactionId = typeof body.transaction_id === 'string' ? body.transaction_id : topup.gatewayTransactionId;
-            topup.gatewayStatus = rawStatus;
-          } else if ((isCancelled || isFailed) && !topup.walletCredited) {
-            topup.status = isCancelled ? 'cancelled' : 'failed';
-            topup.failureReason = `Webhook gateway: ${rawStatus.toUpperCase()}`;
-            topup.verifiedAt = new Date().toISOString();
-            topup.verifiedBy = verifierLabel;
-            topup.gatewayStatus = rawStatus;
-            appendAudit(
-              data,
-              verifierLabel,
-              'bos',
-              'WEBHOOK_TOPUP_GAGAL',
-              `Webhook menandai top-up ${topup.id} berstatus ${topup.status.toUpperCase()}.`,
-            );
-          }
-
-          await saveWithSync(store, data, { eventType: 'config_updated' });
-          return { ok: true, topup: sanitizeBossTopup(topup) };
-        });
-
-        if (!topupOutcome.ok) return jsonResponse({ error: topupOutcome.error }, topupOutcome.status);
-        return jsonResponse({ ok: true, topup: topupOutcome.topup });
-      }
-
-      // Handle Booking Order Webhook
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; booking: BookingRecord }
-      >(async () => {
-        const data = await store.readState();
-        const order = data.bookings.find((b) => !b.archived && b.id.toUpperCase() === orderId);
-        if (!order) return { ok: false, status: 404, error: 'Order tidak ditemukan.' };
-
-        if (order.doorPayment || order.secondaryPayment) return { ok: false, status: 409, error: 'Pembayaran online tidak tersedia untuk pesanan ini.' };
-        if (grossAmountNum !== order.totalPrice) {
-          return {
-            ok: false,
-            status: 400,
-            error: `Nominal webhook (${grossAmountNum}) tidak sesuai tagihan order (${order.totalPrice}).`,
-          };
-        }
-
-        if (isSuccess) {
-          const code = await settleOrderAsPaid(data, order, verifierLabel, {
-            gatewayTransactionId:
-              typeof body.transaction_id === 'string' ? body.transaction_id : undefined,
-            gatewayStatus: rawStatus,
-          });
-          await store.markSeatLocksPaid({
-            routeId: order.routeId,
-            date: order.date,
-            departureTime: order.departureTime,
-            seatNumbers: order.seatNumbers,
-            orderId: order.id,
-          });
-          appendAudit(
-            data,
-            verifierLabel,
-            'transaksi',
-            'WEBHOOK_PEMBAYARAN_PAID',
-            `Webhook memverifikasi pembayaran ${order.id} -> Kode Booking unik ${code} diterbitkan.`,
-          );
-        } else if (isCancelled || isFailed) {
-          markOrderUnpaidInvalid(
-            order,
-            isCancelled ? 'cancelled' : 'failed',
-            `Webhook gateway: ${rawStatus.toUpperCase()}`,
-            verifierLabel,
-            rawStatus,
-          );
-          await store.releaseSeatLocks({
-            routeId: order.routeId,
-            date: order.date,
-            departureTime: order.departureTime,
-            seatNumbers: order.seatNumbers,
-            orderId: order.id,
-          });
-          appendAudit(
-            data,
-            verifierLabel,
-            'transaksi',
-            'WEBHOOK_PEMBAYARAN_DITOLAK',
-            `Webhook menandai ${order.id} berstatus ${order.paymentStatus.toUpperCase()} dan melepas kursi.`,
-          );
-        } else if (rawStatus === 'pending') {
-          order.gatewayStatus = 'pending';
-          if (typeof body.transaction_id === 'string') {
-            order.gatewayTransactionId = body.transaction_id;
-          }
-          order.bookingCode = null;
-          order.qrToken = null;
-        }
-
-        await saveWithSync(store, data, {
-          eventType: isCancelled || isFailed ? 'booking_cancelled' : 'payment_updated',
-          routeId: order.routeId,
-          date: order.date,
-          departureTime: order.departureTime,
-        });
-        return { ok: true, booking: sanitizePublicBooking(order) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse({ ok: true, booking: outcome.booking });
-    }
-
-    // Booking-only flow: no payment gateway or proof uploads for door reservations.
     // 5. Kondektur Endpoints
     if (method === 'GET' && path === '/api/conductor/manifest') {
       const auth = await requireConductor(request, store, env, options);
@@ -2225,9 +1435,9 @@ export async function handleApiRequest(
           if(candidate.paymentStatus==='cancelled'||candidate.paymentStatus==='failed') return {ok:true,booking:candidate};
           if(candidate.paymentStatus!=='pending'||!candidate.doorPayment)return {ok:false,status:409,error:'Tiket lunas tidak boleh ditolak tanpa rekonsiliasi Admin Pusat.'};
           markOrderUnpaidInvalid(candidate,'cancelled','Booking ditolak kondektur: penumpang tidak jadi naik.',caller.email);
-          appendAudit(data,caller.email,'transaksi','BOOKING_DITOLAK',`Kode ${candidate.bookingCode}; kursi ${candidate.seatNumbers.join(', ')} dilepas.`);
-          refundCancelledCommissions(data);
-          await store.saveBookingActionState(data,{bookingCode:candidate.bookingCode,eventType:'booking_cancelled',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime},'release');
+          // Rejection reason and actor are recorded on the booking itself.
+
+          await store.saveBookingActionState(data,{bookingCode:candidate.bookingCode,eventType:'booking_cancelled',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime});
           return {ok:true,booking:candidate};
         }
         if(action==='pay'&&isBookingPaymentSettled(candidate))return {ok:false,status:409,error:'Tiket sudah lunas. Gunakan CHECK-IN.'};
@@ -2237,15 +1447,11 @@ export async function handleApiRequest(
           const method=body.paymentMethod;
           if(action!=='pay'||(method!=='CASH'&&method!=='TRANSFER'))return {ok:false,status:400,error:'Pilih BAYAR CASH atau BAYAR TRANSFER setelah dana diterima.'};
           if(!caller.isAdmin && (candidate.ownerBossEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Pemilik kendaraan berubah. Hubungi Admin Utama.'};
-          if(candidate.secondaryPaymentEmail){
-            const q=await store.getRegionQuota(candidate.secondaryPaymentEmail);
-            if(q.remaining<candidate.seatNumbers.length||Number(q.holds[candidate.id])!==candidate.seatNumbers.length)return {ok:false,status:409,error:'Token tidak cukup. Hubungi Admin Utama.'};
-          }
           await settleOrderAsPaid(data,candidate,caller.email);
           candidate.paymentMethod=method;candidate.paymentConductorName=caller.isAdmin?'Admin Utama':liveBus.conductorName||caller.email;
           candidate.status='booked';
-          appendAudit(data,caller.email,'transaksi','BAYAR_DI_PINTU',`Kode ${candidate.bookingCode}; Kenek ${candidate.paymentConductorName}; ${method}; ${candidate.paymentVerifiedAt}; ${candidate.seatNumbers.length} kursi. Menunggu CHECK-IN.`);
-          await store.saveBookingActionState(data,{bookingCode:candidate.bookingCode,eventType:'payment_updated',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime},'paid');
+          // The booking contains method, verifiedBy and verifiedAt.
+          await store.saveBookingActionState(data,{bookingCode:candidate.bookingCode,eventType:'payment_updated',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime});
           return {ok:true,booking:candidate};
         }
         if (!isBookingPaymentSettled(candidate)) {
@@ -2288,427 +1494,6 @@ export async function handleApiRequest(
       const auth = await requireBoss(request, store, env, options, requestedBossId);
       if (!auth.ok) return auth.response;
       return jsonResponse(buildBosOverview(auth.data, auth.boss, env));
-    }
-
-    if (method === 'POST' && path === '/api/bos/topup') {
-      const body = await parseJsonBody(request);
-      const requestedBossId = typeof body.bossId === 'string' ? body.bossId : undefined;
-      const auth = await requireBoss(request, store, env, options, requestedBossId);
-      if (!auth.ok) return auth.response;
-
-      const amount = Math.round(Number(body.amount) || 0);
-      const methodName =
-        typeof body.method === 'string' && body.method.trim()
-          ? body.method.trim().slice(0, 60)
-          : 'Transfer Bank VA / QRIS';
-      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 200) : '';
-      const requestedBusId = typeof body.busId === 'string' ? body.busId.trim() : '';
-
-      if (amount < 10_000 || amount > 500_000_000) {
-        return jsonResponse({ error: 'Nominal pengisian saldo minimal Rp10.000.' }, 400);
-      }
-
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; data: BosOverviewResponse; topup: BossTopupRecord }
-      >(async () => {
-        const data = await store.readState();
-        const boss = data.bosses.find((b) => b.id === auth.boss.id);
-        if (!boss) return { ok: false, status: 404, error: 'Akun bos tidak ditemukan.' };
-
-        const ownedBuses = data.buses.filter(
-          (b) =>
-            b.ownerBossId === boss.id ||
-            (b.ownerBossEmail || '').toLowerCase() === boss.ownerEmail.toLowerCase(),
-        );
-        const targetBus = requestedBusId
-          ? ownedBuses.find((b) => b.id === requestedBusId)
-          : ownedBuses[0];
-        if (requestedBusId && !targetBus) {
-          return {
-            ok: false,
-            status: 403,
-            error: 'Armada bus tujuan top-up tidak ditemukan atau bukan milik Anda.',
-          };
-        }
-
-        // STRICT RULE: Top-up starts PENDING and NEVER credits balance before Gateway/Admin verification!
-        const topup: BossTopupRecord = {
-          id: `TOP-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`,
-          bossId: boss.id,
-          busId: targetBus?.id ?? null,
-          busName: targetBus?.name ?? 'Dompet Bos Utama',
-          ownerEmail: boss.ownerEmail,
-          amount,
-          method: methodName,
-          note: note || `Top-up saldo ${targetBus?.name || boss.name}`,
-          status: 'pending',
-          walletCredited: false,
-          createdAt: new Date().toISOString(),
-          createdBy: auth.caller.email,
-        };
-        data.bossTopups.unshift(topup);
-        appendAudit(
-          data,
-          auth.caller.email,
-          'bos',
-          'PERMINTAAN_TOPUP_SALDO',
-          `Bos ${boss.name} mengajukan top-up Rp${amount.toLocaleString('id-ID')} (${targetBus?.name || 'Dompet Utama'}) berstatus PENDING menunggu pembayaran/verifikasi.`,
-        );
-        await saveWithSync(store, data, { eventType: 'config_updated' });
-        return { ok: true, data: buildBosOverview(data, boss, env), topup: sanitizeBossTopup(topup) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse({ ...outcome.data, createdTopup: outcome.topup }, 201);
-    }
-
-    const topupSnapMatch = /^\/api\/bos\/topups\/([^/]+)\/midtrans-snap$/.exec(path);
-    if (method === 'POST' && topupSnapMatch) {
-      const serverKey = getMidtransServerKey(env);
-      if (!serverKey) {
-        return jsonResponse(
-          {
-            error:
-              'Midtrans Gateway belum aktif karena MIDTRANS_SERVER_KEY belum dikonfigurasi pada Secrets server. Gunakan QRIS + bukti bayar atau hubungi Administrator.',
-          },
-          503,
-        );
-      }
-      const auth = await requireBoss(request, store, env, options);
-      if (!auth.ok) return auth.response;
-
-      const topupId = decodeURIComponent(topupSnapMatch[1]).trim().toUpperCase();
-      const topup = auth.data.bossTopups.find((t) => t.id.toUpperCase() === topupId);
-      if (!topup) return jsonResponse({ error: 'Order top-up tidak ditemukan.' }, 404);
-      if (!auth.caller.isAdmin && topup.bossId !== auth.boss.id) {
-        return jsonResponse({ error: 'Akses ditolak untuk top-up mitra lain.' }, 403);
-      }
-      if (topup.status === 'paid') {
-        return jsonResponse({ error: 'Top-up ini sudah diverifikasi lunas (PAID).' }, 409);
-      }
-      if (topup.status !== 'pending') {
-        return jsonResponse({ error: `Top-up berstatus ${topup.status.toUpperCase()}.` }, 400);
-      }
-
-      const mode: 'sandbox' | 'production' = isMidtransProduction(env) ? 'production' : 'sandbox';
-      const snapScriptUrl = `${getMidtransSnapBaseUrl(env)}/snap/snap.js`;
-      const clientKey = getMidtransClientKey(env) || null;
-      if (topup.gatewaySnapToken && topup.gatewayRedirectUrl) {
-        return jsonResponse({
-          ok: true,
-          snapToken: topup.gatewaySnapToken,
-          redirectUrl: topup.gatewayRedirectUrl,
-          clientKey,
-          snapScriptUrl,
-          mode,
-          topup: sanitizeBossTopup(topup),
-        });
-      }
-
-      const authHeader = stringToBase64(`${serverKey}:`);
-      const snapRes = await fetch(`${getMidtransSnapBaseUrl(env)}/snap/v1/transactions`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          Authorization: `Basic ${authHeader}`,
-        },
-        body: JSON.stringify({
-          transaction_details: { order_id: topup.id, gross_amount: topup.amount },
-          item_details: [
-            {
-              id: (topup.busId || topup.bossId).slice(0, 48),
-              price: topup.amount,
-              quantity: 1,
-              name: `Top-up Saldo ${topup.busName || auth.boss.name}`.slice(0, 50),
-            },
-          ],
-          customer_details: {
-            first_name: auth.boss.name.slice(0, 50),
-            email: auth.boss.ownerEmail,
-          },
-          credit_card: { secure: true },
-        }),
-      });
-      const snapData = (await snapRes.json().catch(() => ({}))) as {
-        token?: string;
-        redirect_url?: string;
-      };
-      if (!snapRes.ok || !snapData.token || !snapData.redirect_url) {
-        return jsonResponse({ error: 'Gagal membuat sesi Midtrans top-up saldo.' }, 502);
-      }
-
-      await store.withLock(async () => {
-        const data = await store.readState();
-        const target = data.bossTopups.find((t) => t.id === topup.id);
-        if (target && target.status === 'pending') {
-          target.gatewaySnapToken = snapData.token;
-          target.gatewayRedirectUrl = snapData.redirect_url;
-          target.gatewayStatus = 'snap_created';
-          await saveWithSync(store, data);
-        }
-      });
-
-      return jsonResponse({
-        ok: true,
-        snapToken: snapData.token,
-        redirectUrl: snapData.redirect_url,
-        clientKey,
-        snapScriptUrl,
-        mode,
-      });
-    }
-
-    const topupStatusMatch = /^\/api\/bos\/topups\/([^/]+)\/status$/.exec(path);
-    if (method === 'GET' && topupStatusMatch) {
-      const auth = await requireBoss(request, store, env, options);
-      if (!auth.ok) return auth.response;
-
-      const topupId = decodeURIComponent(topupStatusMatch[1]).trim().toUpperCase();
-      const target = auth.data.bossTopups.find((t) => t.id.toUpperCase() === topupId);
-      if (!target) return jsonResponse({ error: 'Permintaan top-up tidak ditemukan.' }, 404);
-      if (!auth.caller.isAdmin && target.bossId !== auth.boss.id) {
-        return jsonResponse({ error: 'Akses ditolak.' }, 403);
-      }
-
-      const serverKey = getMidtransServerKey(env);
-      if (serverKey && target.status === 'pending') {
-        try {
-          const gwRes = await fetch(
-            `${getMidtransApiBaseUrl(env)}/v2/${encodeURIComponent(target.id)}/status`,
-            {
-              headers: {
-                Accept: 'application/json',
-                Authorization: `Basic ${stringToBase64(`${serverKey}:`)}`,
-              },
-            },
-          );
-          if (gwRes.ok) {
-            const gwData = (await gwRes.json()) as {
-              transaction_status?: string;
-              fraud_status?: string;
-              gross_amount?: string;
-              transaction_id?: string;
-            };
-            const txStatus = (gwData.transaction_status || '').toLowerCase();
-            const fraudOk = !gwData.fraud_status || gwData.fraud_status === 'accept';
-            const grossAmt = Math.round(Number(gwData.gross_amount || 0));
-
-            const fresh = await store.withLock(async () => {
-              const data = await store.readState();
-              const item = data.bossTopups.find((t) => t.id === target.id);
-              if (!item || item.status !== 'pending') return data;
-              if (
-                (txStatus === 'settlement' || (txStatus === 'capture' && fraudOk)) &&
-                grossAmt === item.amount
-              ) {
-                item.gatewayTransactionId = gwData.transaction_id;
-                item.gatewayStatus = txStatus;
-                // Keep PENDING until BOS submits proof and Admin Pusat approves.
-                await saveWithSync(store, data, { eventType: 'config_updated' });
-              } else if (
-                txStatus === 'deny' ||
-                txStatus === 'cancel' ||
-                txStatus === 'expire' ||
-                txStatus === 'failure'
-              ) {
-                item.status = txStatus === 'cancel' || txStatus === 'expire' ? 'cancelled' : 'failed';
-                item.failureReason = `Gateway Midtrans: ${txStatus.toUpperCase()}`;
-                item.gatewayStatus = txStatus;
-                await saveWithSync(store, data, { eventType: 'config_updated' });
-              }
-              return data;
-            });
-            const freshBoss = fresh.bosses.find((b) => b.id === auth.boss.id) ?? auth.boss;
-            return jsonResponse(buildBosOverview(fresh, freshBoss, env));
-          }
-        } catch {
-          // Ignore transient gateway failure
-        }
-      }
-
-      return jsonResponse(buildBosOverview(auth.data, auth.boss, env));
-    }
-
-    const topupProofMatch = /^\/api\/bos\/topups\/([^/]+)\/submit-proof$/.exec(path);
-    if (method === 'POST' && topupProofMatch) {
-      const auth = await requireBoss(request, store, env, options);
-      if (!auth.ok) return auth.response;
-
-      const topupId = decodeURIComponent(topupProofMatch[1]).trim().toUpperCase();
-      const body = await parseJsonBody(request);
-      const payerReference =
-        typeof body.payerReference === 'string' ? body.payerReference.trim() : '';
-      const channel =
-        typeof body.channel === 'string' && body.channel.trim()
-          ? body.channel.trim().slice(0, 60)
-          : 'QRIS / Transfer Bank';
-      const proofImageDataUrl =
-        typeof body.proofImageDataUrl === 'string' ? body.proofImageDataUrl.trim() : '';
-
-      if (payerReference.length < 6 || payerReference.length > 64) {
-        return jsonResponse(
-          { error: 'Nomor referensi transfer / RRN wajib diisi (6-64 karakter).' },
-          400,
-        );
-      }
-      if (!proofImageDataUrl) {
-        return jsonResponse({ error: 'Unggah bukti pembayaran berupa gambar.' }, 400);
-      }
-      // Keep proof + metadata within the Firestore document size limit.
-      if (proofImageDataUrl.length > 880000) return jsonResponse({error:'Gambar bukti terlalu besar. Gunakan gambar maksimal 640 KB.'},400);
-      const verifiedImg = await verifyImageProofDataUrl(proofImageDataUrl);
-      if (!verifiedImg.ok) return jsonResponse({ error: verifiedImg.error }, 400);
-
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; data: BosOverviewResponse }
-      >(async () => {
-        const data = await store.readState();
-        const boss = data.bosses.find((b) => b.id === auth.boss.id)!;
-        const topup = data.bossTopups.find((t) => t.id.toUpperCase() === topupId);
-        if (!topup) return { ok: false, status: 404, error: 'Permintaan top-up tidak ditemukan.' };
-        if (!auth.caller.isAdmin && topup.bossId !== boss.id) {
-          return { ok: false, status: 403, error: 'Akses ditolak.' };
-        }
-        if (topup.status === 'paid') {
-          return { ok: false, status: 409, error: 'Top-up ini sudah diverifikasi PAID.' };
-        }
-        if (topup.status !== 'pending') {
-          return {
-            ok: false,
-            status: 400,
-            error: `Top-up sudah berstatus ${topup.status.toUpperCase()}.`,
-          };
-        }
-
-        const normalizedRef = payerReference.toLowerCase();
-        const dupRef =
-          data.bossTopups.some(
-            (t) => t.id !== topup.id && (t.payerReference || '').trim().toLowerCase() === normalizedRef,
-          ) ||
-          data.bookings.some(
-            (b) => b.paymentProof && b.paymentProof.payerReference.trim().toLowerCase() === normalizedRef,
-          );
-        if (dupRef) {
-          return {
-            ok: false,
-            status: 409,
-            error: 'Nomor referensi transfer sudah pernah dipakai pada transaksi lain.',
-          };
-        }
-
-        const dupHash =
-          data.bossTopups.some((t) => t.id !== topup.id && t.proofHash === verifiedImg.proofHash) ||
-          data.bookings.some((b) => b.paymentProof?.proofHash === verifiedImg.proofHash);
-        if (dupHash) {
-          return {
-            ok: false,
-            status: 409,
-            error: 'Gambar bukti pembayaran ini terdeteksi duplikat dengan transaksi lain.',
-          };
-        }
-
-        topup.payerReference = payerReference;
-        topup.channel = channel;
-        topup.proofHash = verifiedImg.proofHash;
-        topup.proofMimeType = verifiedImg.mimeType;
-        topup.proofDataUrl = proofImageDataUrl;
-        topup.proofSubmittedAt = new Date().toISOString();
-
-        appendAudit(
-          data,
-          auth.caller.email,
-          'bos',
-          'KIRIM_BUKTI_TOPUP',
-          `Bos ${boss.name} mengirim bukti top-up ${topup.id} (Ref: ${payerReference}) menunggu verifikasi Admin.`,
-        );
-        await saveWithSync(store, data, { eventType: 'config_updated' });
-        return { ok: true, data: buildBosOverview(data, boss, env) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse(outcome.data);
-    }
-
-    if (method === 'POST' && path === '/api/bos/wallet-deduct') {
-      const body = await parseJsonBody(request);
-      const requestedBossId = typeof body.bossId === 'string' ? body.bossId : undefined;
-      const auth = await requireBoss(request, store, env, options, requestedBossId);
-      if (!auth.ok) return auth.response;
-
-      const busId = typeof body.busId === 'string' ? body.busId.trim() : '';
-      const amount = Math.round(Number(body.amount) || 0);
-      const txType =
-        body.type === 'settlement_payout' ? 'settlement_payout' : 'operational_deduction';
-      const description =
-        typeof body.description === 'string' && body.description.trim()
-          ? body.description.trim().slice(0, 200)
-          : '';
-
-      if (!busId) return jsonResponse({ error: 'Pilih unit bus yang saldonya akan dipotong.' }, 400);
-      if (amount <= 0 || amount > 500_000_000) {
-        return jsonResponse({ error: 'Nominal pemotongan saldo harus lebih dari Rp0.' }, 400);
-      }
-      if (description.length < 3) {
-        return jsonResponse({ error: 'Keterangan pengeluaran / penarikan minimal 3 karakter.' }, 400);
-      }
-
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; data: BosOverviewResponse }
-      >(async () => {
-        const data = await store.readState();
-        const boss = data.bosses.find((b) => b.id === auth.boss.id)!;
-        const bus = data.buses.find((b) => b.id === busId);
-        if (!bus) return { ok: false, status: 404, error: 'Unit bus tidak ditemukan.' };
-        if (!auth.caller.isAdmin && bus.ownerBossId !== boss.id) {
-          return {
-            ok: false,
-            status: 403,
-            error: 'Akses ditolak. Anda hanya dapat mengelola saldo armada milik sendiri.',
-          };
-        }
-
-        const beforeBal = Math.max(0, Math.round(bus.walletBalance ?? 0));
-        if (beforeBal < amount) {
-          return {
-            ok: false,
-            status: 400,
-            error: `Saldo unit ${bus.name} (${beforeBal.toLocaleString('id-ID')}) tidak mencukupi untuk pemotongan Rp${amount.toLocaleString('id-ID')}.`,
-          };
-        }
-
-        const afterBal = beforeBal - amount;
-        adjustBusAndBossBalance(data, bus, boss, -amount);
-
-        appendWalletTx(data, {
-          id: `WTX-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`,
-          busId: bus.id,
-          busName: bus.name,
-          bossId: boss.id,
-          ownerEmail: boss.ownerEmail,
-          type: txType,
-          direction: 'debit',
-          amount,
-          balanceBefore: beforeBal,
-          balanceAfter: afterBal,
-          description,
-          actor: auth.caller.email,
-          createdAt: new Date().toISOString(),
-        });
-
-        appendAudit(
-          data,
-          auth.caller.email,
-          'bos',
-          'POTONG_SALDO_ARMADA',
-          `Pemotongan saldo ${bus.name} sebesar Rp${amount.toLocaleString('id-ID')} (${description}). Sisa saldo: Rp${afterBal.toLocaleString('id-ID')}.`,
-        );
-        await saveWithSync(store, data, { eventType: 'config_updated' });
-        return { ok: true, data: buildBosOverview(data, boss, env) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse(outcome.data);
     }
 
     const bosScheduleMatch = /^\/api\/bos\/buses\/([^/]+)\/schedules$/.exec(path);
@@ -3265,7 +2050,7 @@ export async function handleApiRequest(
           conductorName,
           conductorEmail: conductorEmail || CENTRAL_ADMIN_EMAIL,
           conductorPhone,
-          walletBalance: Math.max(0, Math.round(Number(body.walletBalance) || 0)),
+          walletBalance: 0,
           active: body.active !== false,
         };
         if (data.buses.some(b=>(b.conductorEmail||'').toLowerCase()===(bus.conductorEmail||'').toLowerCase()&&(b.ownerBossEmail||'').toLowerCase()!==(bus.ownerBossEmail||'').toLowerCase()) && bus.conductorEmail!==CENTRAL_ADMIN_EMAIL) throw new RegionQuotaError('Kondektur sudah terdaftar pada daerah lain.');
@@ -3281,75 +2066,6 @@ export async function handleApiRequest(
         return buildAdminOverview(data, env);
       });
       return jsonResponse(overview, 201);
-    }
-
-    const busWalletAdjustMatch = /^\/api\/admin\/buses\/([^/]+)\/wallet-adjust$/.exec(path);
-    if (method === 'POST' && busWalletAdjustMatch) {
-      const auth = await requireAdmin(request, env, options);
-      if (!auth.ok) return auth.response;
-
-      const busId = decodeURIComponent(busWalletAdjustMatch[1]);
-      const body = await parseJsonBody(request);
-      const direction = body.direction === 'debit' ? 'debit' : 'credit';
-      const amount = Math.round(Number(body.amount) || 0);
-      const description =
-        typeof body.description === 'string' ? body.description.trim().slice(0, 200) : '';
-
-      if (amount <= 0 || amount > 500_000_000) {
-        return jsonResponse({ error: 'Nominal penyesuaian saldo wajib lebih dari Rp0.' }, 400);
-      }
-      if (description.length < 3) {
-        return jsonResponse({ error: 'Catatan alasan penyesuaian minimal 3 karakter.' }, 400);
-      }
-
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; data: AdminOverviewResponse }
-      >(async () => {
-        const data = await store.readState();
-        const bus = data.buses.find((b) => b.id === busId);
-        if (!bus) return { ok: false, status: 404, error: 'Unit bus tidak ditemukan.' };
-        const beforeBal = Math.max(0, Math.round(bus.walletBalance ?? 0));
-        if (direction === 'debit' && beforeBal < amount) {
-          return {
-            ok: false,
-            status: 400,
-            error: `Saldo bus ${bus.name} (${beforeBal.toLocaleString('id-ID')}) tidak cukup untuk dikurangi Rp${amount.toLocaleString('id-ID')}.`,
-          };
-        }
-        const delta = direction === 'debit' ? -amount : amount;
-        const boss = findBossForBus(data, bus);
-        adjustBusAndBossBalance(data, bus, boss, delta);
-        const afterBal = Math.max(0, Math.round(bus.walletBalance));
-
-        appendWalletTx(data, {
-          id: `WTX-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`,
-          busId: bus.id,
-          busName: bus.name,
-          bossId: boss?.id ?? '',
-          ownerEmail: boss?.ownerEmail ?? bus.ownerBossEmail ?? CENTRAL_ADMIN_EMAIL,
-          type: 'manual_adjustment',
-          direction,
-          amount,
-          balanceBefore: beforeBal,
-          balanceAfter: afterBal,
-          description,
-          actor: auth.caller.email,
-          createdAt: new Date().toISOString(),
-        });
-
-        appendAudit(
-          data,
-          auth.caller.email,
-          'bus',
-          direction === 'credit' ? 'TAMBAH_SALDO_BUS_ADMIN' : 'POTONG_SALDO_BUS_ADMIN',
-          `Admin ${direction === 'credit' ? 'menambah' : 'memotong'} saldo ${bus.name} sebesar Rp${amount.toLocaleString('id-ID')} (${description}).`,
-        );
-        await saveWithSync(store, data, { eventType: 'config_updated' });
-        return { ok: true, data: buildAdminOverview(data, env) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse(outcome.data);
     }
 
     const adminBusMatch = /^\/api\/admin\/buses\/([^/]+)$/.exec(path);
@@ -3531,7 +2247,7 @@ export async function handleApiRequest(
           ownerEmail,
           contact,
           companyLabel,
-          walletBalance: Math.max(0, Math.round(Number(body.walletBalance) || 0)),
+          walletBalance: 0,
           active: body.active !== false,
           permissions: {
             canViewManifest: perms.canViewManifest !== false,
@@ -3578,9 +2294,7 @@ export async function handleApiRequest(
         if (typeof body.companyLabel === 'string' && body.companyLabel.trim()) {
           boss.companyLabel = body.companyLabel.trim();
         }
-        if (body.walletBalance !== undefined && Number.isFinite(Number(body.walletBalance))) {
-          boss.walletBalance = Math.max(0, Math.round(Number(body.walletBalance)));
-        }
+
         if (typeof body.active === 'boolean') boss.active = body.active;
         if (body.permissions && typeof body.permissions === 'object') {
           const p = body.permissions as Record<string, unknown>;
@@ -3644,223 +2358,6 @@ export async function handleApiRequest(
 
       if (!outcome) return jsonResponse({ error: 'Akun bos tidak ditemukan.' }, 404);
       return jsonResponse(outcome);
-    }
-
-    const adminVerifyTopupMatch = /^\/api\/admin\/topups\/([^/]+)\/verify$/.exec(path);
-    if (method === 'POST' && adminVerifyTopupMatch) {
-      const auth = await requireAdmin(request, env, options);
-      if (!auth.ok) return auth.response;
-
-      const topupId = decodeURIComponent(adminVerifyTopupMatch[1]).trim().toUpperCase();
-      const body = await parseJsonBody(request);
-      const decision =
-        body.decision === 'paid'
-          ? 'paid'
-          : body.decision === 'cancelled'
-            ? 'cancelled'
-            : 'failed';
-      const note =
-        typeof body.note === 'string' && body.note.trim()
-          ? body.note.trim().slice(0, 240)
-          : typeof body.reason === 'string'
-            ? body.reason.trim().slice(0, 240)
-            : '';
-
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; data: AdminOverviewResponse }
-      >(async () => {
-        const data = await store.readState();
-        const topup = data.bossTopups.find((t) => t.id.toUpperCase() === topupId);
-        if (!topup) return { ok: false, status: 404, error: 'Permintaan top-up tidak ditemukan.' };
-
-        if (decision === 'paid') {
-          if (topup.walletCredited) return {ok:true,data:buildAdminOverview(data,env)};
-          if (topup.status !== 'pending') return {ok:false,status:409,error:'Hanya top-up PENDING yang dapat disahkan.'};
-          if (!topup.proofSubmittedAt || !topup.proofHash || !topup.proofDataUrl || !topup.payerReference) return {ok:false,status:409,error:'BOS wajib mengirim bukti pembayaran sebelum Admin Pusat menyetujui saldo.'};
-          settleTopupAsPaid(data, topup, auth.caller.email);
-          appendAudit(
-            data,
-            auth.caller.email,
-            'bos',
-            'VERIFIKASI_TOPUP_PAID',
-            `Admin menyetujui top-up ${topup.id} sebesar Rp${topup.amount.toLocaleString('id-ID')} (${topup.busName || topup.ownerEmail}).${note ? ` Catatan: ${note}` : ''}`,
-          );
-        } else {
-          if (topup.walletCredited) {
-            return {
-              ok: false,
-              status: 409,
-              error: 'Top-up yang sudah dikreditkan ke dompet tidak dapat ditolak.',
-            };
-          }
-          topup.status = decision;
-          topup.failureReason = note || `Ditolak oleh Administrator (${decision.toUpperCase()}).`;
-          topup.verifiedAt = new Date().toISOString();
-          topup.verifiedBy = auth.caller.email;
-          appendAudit(
-            data,
-            auth.caller.email,
-            'bos',
-            'TOLAK_TOPUP_SALDO',
-            `Admin menolak top-up ${topup.id} (${decision.toUpperCase()}).${note ? ` Alasan: ${note}` : ''}`,
-          );
-        }
-
-        await saveWithSync(store, data, { eventType: 'config_updated' });
-        return { ok: true, data: buildAdminOverview(data, env) };
-      });
-
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse(outcome.data);
-    }
-
-    // Central BOS top-up bank profile: reuse the existing server-only payment
-    // profile storage, keyed exclusively to the central administrator.
-    // Never expose the account through the passenger/public configuration.
-    if (path === '/api/admin/topup-bank' || path === '/api/bos/topup-bank') {
-      const adminPath = path === '/api/admin/topup-bank';
-      if (adminPath) {
-        const auth = await requireAdmin(request,env,options);
-        if (!auth.ok) return auth.response;
-      } else {
-        const auth = await requireBoss(request,store,env,options);
-        if (!auth.ok) return auth.response;
-      }
-      const owner = CENTRAL_ADMIN_EMAIL.toLowerCase();
-      if (method === 'GET') {
-        const profile = await store.getSecondaryPayment(owner);
-        const bank = profile?.bankName && profile.accountNumber && profile.accountHolder
-          ? {bankName:profile.bankName,accountNumber:profile.accountNumber,accountHolder:profile.accountHolder} : null;
-        return jsonResponse({bank});
-      }
-      if (!adminPath || method !== 'PUT') return jsonResponse({error:'Hanya Admin Pusat dapat mengubah rekening top-up.'},405);
-      const body = await parseJsonBody(request);
-      const field = (key:string) => typeof body[key] === 'string' ? (body[key] as string).trim() : '';
-      const bankName=field('bankName'), accountNumber=field('accountNumber'), accountHolder=field('accountHolder');
-      const clearing=body.clear===true;
-      if (!clearing && (!bankName || bankName.length>80 || !/^[0-9]{5,30}$/.test(accountNumber) || !accountHolder || accountHolder.length>100))
-        return jsonResponse({error:'Isi nama bank, nomor rekening 5-30 digit, dan nama pemilik rekening.'},400);
-      const bank = clearing ? null : {bankName,accountNumber,accountHolder};
-      await store.setSecondaryPayment(owner,{...(bank??{bankName:'',accountNumber:'',accountHolder:''}),qrPayload:''});
-      // The existing BOS polling also observes changes if sync delivery is delayed.
-      return jsonResponse({bank});
-    }
-
-    // Admin Payment QR
-    if (method === 'GET' && path === '/api/admin/payment-qr') {
-      const auth = await requireAdmin(request, env, options);
-      if (!auth.ok) return auth.response;
-      const data = await store.readState();
-      return jsonResponse({
-        activePaymentQr: getActivePaymentQr(data),
-        paymentQrHistory: data.paymentQrHistory,
-      });
-    }
-
-    if (method === 'POST' && path === '/api/admin/payment-qr') {
-      const auth = await requireAdmin(request, env, options);
-      if (!auth.ok) return auth.response;
-
-      const body = await parseJsonBody(request);
-      const label = typeof body.label === 'string' ? body.label.trim() : '';
-      const qrPayload = typeof body.qrPayload === 'string' ? body.qrPayload.trim() : '';
-      const sourceType =
-        body.sourceType === 'camera' || body.sourceType === 'upload' ? body.sourceType : 'manual';
-      const verified = body.verified === true;
-      const activateImmediately = body.activateImmediately === true && verified;
-
-      if (label.length < 2 || qrPayload.length > 1000 || !validStaticQris(qrPayload)) {
-        return jsonResponse({ error: 'Masukkan label dan QRIS statis resmi yang valid (tanpa nominal tetap). QR tiket bukan QRIS pembayaran.' }, 400);
-      }
-
-      const overview = await store.withLock(async () => {
-        const data = await store.readState();
-        const now = new Date().toISOString();
-        if (activateImmediately) {
-          for (const existing of data.paymentQrHistory) {
-            if (existing.active) {
-              existing.active = false;
-              existing.deactivatedAt = now;
-            }
-          }
-        }
-        const newQr: PaymentQrConfig = {
-          id: `QR-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`,
-          label: label.slice(0, 80),
-          qrPayload: qrPayload.slice(0, 1000),
-          sourceType,
-          active: activateImmediately,
-          verified,
-          createdAt: now,
-          createdBy: auth.caller.email,
-          activatedAt: activateImmediately ? now : undefined,
-        };
-        data.paymentQrHistory.unshift(newQr);
-        appendAudit(
-          data,
-          auth.caller.email,
-          'qr',
-          activateImmediately ? 'GANTI_AKTIFKAN_QR_BAYAR' : 'SIMPAN_DRAFT_QR_BAYAR',
-          `Menambahkan QR pembayaran "${newQr.label}" (${sourceType})${activateImmediately ? ' dan mengaktifkannya untuk transaksi baru.' : '.'}`,
-        );
-        await saveWithSync(store, data, { eventType: 'config_updated' });
-        return buildAdminOverview(data, env);
-      });
-      return jsonResponse(overview, 201);
-    }
-
-    const adminQrMatch = /^\/api\/admin\/payment-qr\/([^/]+)$/.exec(path);
-    if (method === 'PUT' && adminQrMatch) {
-      const auth = await requireAdmin(request, env, options);
-      if (!auth.ok) return auth.response;
-
-      const qrId = decodeURIComponent(adminQrMatch[1]);
-      const body = await parseJsonBody(request);
-      const outcome = await store.withLock<
-        { ok: false; status: number; error: string } | { ok: true; data: AdminOverviewResponse }
-      >(async () => {
-        const data = await store.readState();
-        const qr = data.paymentQrHistory.find((q) => q.id === qrId);
-        if (!qr) return { ok: false, status: 404, error: 'QR pembayaran tidak ditemukan.' };
-        const now = new Date().toISOString();
-        if (typeof body.verified === 'boolean') qr.verified = body.verified;
-        if (typeof body.label === 'string' && body.label.trim()) {
-          qr.label = body.label.trim().slice(0, 80);
-        }
-        if (typeof body.active === 'boolean') {
-          if (body.active && (!qr.verified || qr.id === 'qr-m3car-default' || !validStaticQris(qr.qrPayload))) {
-            return {
-              ok: false,
-              status: 400,
-              error: 'QR harus diuji/diverifikasi terlebih dahulu sebelum diaktifkan.',
-            };
-          }
-          if (body.active) {
-            for (const other of data.paymentQrHistory) {
-              if (other.id !== qr.id && other.active) {
-                other.active = false;
-                other.deactivatedAt = now;
-              }
-            }
-            qr.active = true;
-            qr.activatedAt = now;
-          } else {
-            qr.active = false;
-            qr.deactivatedAt = now;
-          }
-        }
-        appendAudit(
-          data,
-          auth.caller.email,
-          'qr',
-          qr.active ? 'AKTIFKAN_QR_BAYAR' : 'NONAKTIFKAN_QR_BAYAR',
-          `Memperbarui QR pembayaran "${qr.label}" (Terverifikasi: ${qr.verified ? 'Ya' : 'Belum'}, Aktif: ${qr.active ? 'Ya' : 'Tidak'}).`,
-        );
-        await saveWithSync(store, data, { eventType: 'config_updated' });
-        return { ok: true, data: buildAdminOverview(data, env) };
-      });
-      if (!outcome.ok) return jsonResponse({ error: outcome.error }, outcome.status);
-      return jsonResponse(outcome.data);
     }
 
     // Admin Transactions & Recovery
@@ -3938,17 +2435,10 @@ export async function handleApiRequest(
           return { ok: false, status: 404, error: 'Transaksi / pesanan tidak ditemukan.' };
         }
 
-        if (target.commissionDebit && target.walletCredited && decision !== 'paid') return {ok:false,status:409,error:'Booking lunas tidak dapat ditandai hangus atau batal.'};
+        if (isBookingPaymentSettled(target) && decision !== 'paid') return {ok:false,status:409,error:'Booking lunas tidak dapat ditandai hangus atau batal.'};
         if (decision === 'paid') {
           if(target.doorPayment && !isBookingPaymentSettled(target))return {ok:false,status:409,error:'Booking pintu bus harus disahkan kenek melalui metode CASH/TRANSFER.'};
           const code = await settleOrderAsPaid(data, target, auth.caller.email);
-          await store.markSeatLocksPaid({
-            routeId: target.routeId,
-            date: target.date,
-            departureTime: target.departureTime,
-            seatNumbers: target.seatNumbers,
-            orderId: target.id,
-          });
           appendAudit(
             data,
             auth.caller.email,
@@ -3966,13 +2456,6 @@ export async function handleApiRequest(
                 : 'Bukti / pembayaran ditolak (FAILED) oleh Administrator.'),
             auth.caller.email,
           );
-          await store.releaseSeatLocks({
-            routeId: target.routeId,
-            date: target.date,
-            departureTime: target.departureTime,
-            seatNumbers: target.seatNumbers,
-            orderId: target.id,
-          });
           appendAudit(
             data,
             auth.caller.email,
@@ -4029,13 +2512,6 @@ export async function handleApiRequest(
           },
         });
         target.archived = true;
-        await store.releaseSeatLocks({
-          routeId: target.routeId,
-          date: target.date,
-          departureTime: target.departureTime,
-          seatNumbers: target.seatNumbers,
-          orderId: target.id,
-        });
         appendAudit(
           data,
           auth.caller.email,
@@ -4133,33 +2609,19 @@ export async function handleApiRequest(
           body.paymentStatus === 'failed' ||
           body.paymentStatus === 'cancelled'
             ? body.paymentStatus
-            : (target.commissionDebit ? target.paymentStatus : 'recovered');
-        if (target.commissionDebit) {
-          // Identity corrections must not reissue the ticket or release its existing seat lock.
+            : ((target.doorPayment||target.commissionDebit) ? target.paymentStatus : 'recovered');
+        if (target.doorPayment || target.commissionDebit) {
+          // Corrections cannot resurrect or mark tickets paid outside conductor flow.
           if (nextPaymentStatus !== target.paymentStatus) throw new RegionQuotaError('Status booking tidak dapat diubah lewat pemulihan.');
         } else if (nextPaymentStatus === 'paid' || nextPaymentStatus === 'recovered') {
           await settleOrderAsPaid(data, target, auth.caller.email, {
             keepRecoveredStatus: nextPaymentStatus === 'recovered',
-          });
-          await store.markSeatLocksPaid({
-            routeId: target.routeId,
-            date: target.date,
-            departureTime: target.departureTime,
-            seatNumbers: target.seatNumbers,
-            orderId: target.id,
           });
         } else {
           target.paymentStatus = nextPaymentStatus;
           if (!target.doorPayment) target.bookingCode = null;
           target.qrToken = null;
           target.status = 'booked';
-          await store.releaseSeatLocks({
-            routeId: target.routeId,
-            date: target.date,
-            departureTime: target.departureTime,
-            seatNumbers: target.seatNumbers,
-            orderId: target.id,
-          });
         }
 
         const changesSummary =

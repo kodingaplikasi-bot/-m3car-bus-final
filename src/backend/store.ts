@@ -141,17 +141,6 @@ export interface StoreAdapter {
     },
   ): Promise<void>;
   withLock<T>(fn: () => Promise<T>): Promise<T>;
-  acquireSeatLocks(
-    params: SeatLockAcquireParams,
-  ): Promise<{ ok: true } | { ok: false; conflictedSeats: number[] }>;
-  markSeatLocksPaid(params: {
-    routeId: string;
-    date: string;
-    departureTime: string;
-    seatNumbers: number[];
-    orderId: string;
-  }): Promise<void>;
-  releaseSeatLocks(params: SeatLockReleaseParams): Promise<void>;
   saveBackupPayload(backupId: string, jsonText: string, snapshot?:StoreData): Promise<void>;
   readBackupPayload(backupId: string): Promise<string | null>;
 }
@@ -479,14 +468,7 @@ export class MemoryStore implements StoreAdapter {
     return cleanPlain(b);
   }
   async readBookingActionState(_code:string,_action:'pay'|'checkin'|'reject'):Promise<StoreData>{return this.readState();}
-  async saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta,seatChange?:'paid'|'release'):Promise<void>{
-    const b=next.bookings.find(x=>x.bookingCode===meta.bookingCode);
-    if(seatChange&&b){
-      const p={routeId:b.routeId,date:b.date,departureTime:b.departureTime,seatNumbers:b.seatNumbers,orderId:b.id};
-      if(seatChange==='paid')await this.markSeatLocksPaid(p);else await this.releaseSeatLocks(p);
-    }
-    await this.saveState(next,{syncMeta:meta});
-  }
+  async saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta):Promise<void>{await this.saveState(next,{syncMeta:meta});}
   async readBusById(id:string):Promise<BusUnit|null>{const b=this.data.buses.find(x=>x.id===id);return b?cleanPlain(b):null;}
   async readBookingPage(busId?:string,cursor?:string){
     const page=this.data.bookings.filter(b=>(!busId||b.busId===busId)&&(!cursor||b.id>cursor)).sort((a,b)=>a.id.localeCompare(b.id)).slice(0,20);
@@ -531,70 +513,6 @@ export class MemoryStore implements StoreAdapter {
       () => undefined,
     );
     return next;
-  }
-
-  private seatLockKey(routeId: string, date: string, departureTime: string, seat: number): string {
-    return `${safeDocId(routeId)}__${date}__${departureTime.replace(':', '')}__S${seat}`;
-  }
-
-  async acquireSeatLocks(
-    params: SeatLockAcquireParams,
-  ): Promise<{ ok: true } | { ok: false; conflictedSeats: number[] }> {
-    const nowMs = params.nowMs ?? Date.now();
-    const conflicts: number[] = [];
-    for (const seat of params.seatNumbers) {
-      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
-      const existing = this.seatLocks.get(key);
-      if (existing) {
-        if (existing.status === 'paid') {
-          conflicts.push(seat);
-        } else {
-          const exp = new Date(existing.holdExpiresAt).getTime();
-          if (Number.isFinite(exp) && exp > nowMs) {
-            conflicts.push(seat);
-          }
-        }
-      }
-    }
-    if (conflicts.length > 0) {
-      return { ok: false, conflictedSeats: conflicts };
-    }
-    for (const seat of params.seatNumbers) {
-      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
-      this.seatLocks.set(key, {
-        orderId: params.orderId,
-        status: 'pending',
-        holdExpiresAt: params.holdExpiresAt,
-      });
-    }
-    return { ok: true };
-  }
-
-  async markSeatLocksPaid(params: {
-    routeId: string;
-    date: string;
-    departureTime: string;
-    seatNumbers: number[];
-    orderId: string;
-  }): Promise<void> {
-    for (const seat of params.seatNumbers) {
-      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
-      this.seatLocks.set(key, {
-        orderId: params.orderId,
-        status: 'paid',
-        holdExpiresAt: '2099-12-31T23:59:59.000Z',
-      });
-    }
-  }
-
-  async releaseSeatLocks(params: SeatLockReleaseParams): Promise<void> {
-    for (const seat of params.seatNumbers) {
-      const key = this.seatLockKey(params.routeId, params.date, params.departureTime, seat);
-      const existing = this.seatLocks.get(key);
-      if (!params.orderId || !existing || existing.orderId === params.orderId) {
-        this.seatLocks.delete(key);
-      }
-    }
   }
 
   async saveBackupPayload(backupId: string, jsonText: string,snapshot?:StoreData): Promise<void> {
@@ -714,7 +632,8 @@ export class FirestoreRestStore implements StoreAdapter {
   private lastKnownDocs = new Map<string, string>();
   private bookingBaselines = new WeakMap<StoreData, Map<string, BookingRecord>>();
   private stateFences = new WeakMap<StoreData,FsDocument|null>();
-  private bookingActionScopes=new WeakMap<StoreData,{booking:FsDocument;bus:FsDocument|null;boss:FsDocument|null;fence:FsDocument|null}>();
+  private bookingActionScopes=new WeakMap<StoreData,FsDocument>();
+  private bookingVersions=new WeakMap<StoreData,Map<string,FsDocument>>();
   private syncVersionCounter = 0;
 
   constructor(env: AppEnv) {
@@ -903,7 +822,7 @@ export class FirestoreRestStore implements StoreAdapter {
     return `${this.dbRootPath}/documents/${collection}/${safeDocId(docId)}`;
   }
 
-  private async listCollection(collection: string, token: string, includeDocId=false): Promise<Array<Record<string, unknown>>> {
+  private async listCollection(collection: string, token: string, includeDocId=false,versions?:Map<string,FsDocument>): Promise<Array<Record<string, unknown>>> {
     const results: Array<Record<string, unknown>> = [];
     let pageToken = '';
     do {
@@ -922,6 +841,7 @@ export class FirestoreRestStore implements StoreAdapter {
         const parsed = fromFsFields(d.fields);
         const rawId = d.name?.split('/').pop() || '';
         const cacheKey = `${collection}/${rawId}`;
+        if(versions)versions.set(String(parsed.id||rawId),d);
         this.lastKnownDocs.set(cacheKey, JSON.stringify(parsed));
         results.push(includeDocId?{...parsed,__docId:rawId}:parsed);
       }
@@ -1010,70 +930,26 @@ export class FirestoreRestStore implements StoreAdapter {
   // Financial action state: load only the target booking, current armada and
   // original commission owner (for refunds). Legacy token bookings retain
   // their established settlement path until they are completed.
-  async readBookingActionState(code:string,action:'pay'|'checkin'|'reject'):Promise<StoreData>{
+  async readBookingActionState(code:string,_action:'pay'|'checkin'|'reject'):Promise<StoreData>{
     const token=await this.getToken();
-    const fence=await this.readVersioned('bus_state_fence','global',token);
     const document=await this.findBookingDocument(code,token);
-    const b=document?fromFsFields(document.fields) as unknown as BookingRecord:null;
     const state=createCleanBootstrapStore();
-    state.bookings=[];state.buses=[];state.bosses=[];state.routes=[];state.drivers=[];
-    state.bossTopups=[];state.walletTransactions=[];state.paymentQrHistory=[];state.seatBlocks=[];state.auditLogs=[];state.backups=[];
-    if(!document||!b||b.archived||b.bookingCode?.toUpperCase()!==code)return state;
-    if(!b.doorPayment||!b.commissionDebit||b.secondaryPaymentEmail)return this.readState();
-    const bus=b.busId?await this.readVersioned('buses',b.busId,token):null;
-    const boss=action==='reject'&&b.commissionDebit.bossId?await this.readVersioned('bosses',b.commissionDebit.bossId,token):null;
-    state.bookings=[b];
-    if(bus)state.buses=[fromFsFields(bus.fields) as unknown as BusUnit];
-    if(boss)state.bosses=[fromFsFields(boss.fields) as unknown as BossAccount];
-    this.bookingActionScopes.set(state,{booking:document,bus,boss,fence});
+    state.bookings=[];state.buses=[];state.bosses=[];state.routes=[];state.drivers=[];state.bossTopups=[];state.walletTransactions=[];state.auditLogs=[];state.backups=[];state.paymentQrHistory=[];state.seatBlocks=[];
+    if(!document)return state;
+    const b=fromFsFields(document.fields) as unknown as BookingRecord;
+    if(b.archived||b.bookingCode?.toUpperCase()!==code)return state;
+    const bus=b.busId?await this.getDoc('buses',b.busId,token):null;
+    if(bus)state.buses=[bus as unknown as BusUnit];
+    state.bookings=[b];this.bookingActionScopes.set(state,document);
     return state;
   }
-  async saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta,seatChange?:'paid'|'release'):Promise<void>{
-    const scope=this.bookingActionScopes.get(next);
-    const b=next.bookings.find(x=>x.bookingCode===meta.bookingCode);
-    if(!b)throw new RegionQuotaError('Booking tidak ditemukan.');
-    if(!scope){
-      const params={routeId:b.routeId,date:b.date,departureTime:b.departureTime,seatNumbers:b.seatNumbers,orderId:b.id};
-      if(seatChange==='paid')await this.markSeatLocksPaid(params);
-      if(seatChange==='release')await this.releaseSeatLocks(params);
-      return this.saveState(next,{syncMeta:meta});
-    }
-    const token=await this.getToken();
-    if(!scope.booking.name||!scope.booking.updateTime||next.bookings.length!==1)throw new RegionQuotaError('Snapshot booking tidak valid.');
-    const writes:Array<Record<string,unknown>>=[
-      {update:{name:scope.booking.name,fields:toFsFields(cleanPlain(b) as unknown as Record<string,unknown>)},currentDocument:{updateTime:scope.booking.updateTime}}
-    ];
-    // Only change wallets on refund; preserve all other fleet and owner fields.
-    for(const [old,record] of [[scope.bus,next.buses[0]],[scope.boss,next.bosses[0]]] as const){
-      if(old?.name&&old.updateTime&&record&&Number(fromFsFields(old.fields).walletBalance??0)!==Number(record.walletBalance??0)){
-        writes.push({update:{name:old.name,fields:toFsFields({walletBalance:record.walletBalance??0})},updateMask:{fieldPaths:['walletBalance']},currentDocument:{updateTime:old.updateTime}});
-      }
-    }
-    for(const tx of next.walletTransactions)writes.push(this.versionedWrite('wallet_transactions',tx.id,cleanPlain(tx) as unknown as Record<string,unknown>,null));
-    for(const log of next.auditLogs)writes.push(this.versionedWrite('audit_logs',log.id,cleanPlain(log) as unknown as Record<string,unknown>,null));
-    if(seatChange){
-      for(const seat of b.seatNumbers){
-        const id=this.seatLockDocId(b.routeId,b.date,b.departureTime,seat);
-        const old=await this.readVersioned('seat_locks',id,token);
-        if(!old||fromFsFields(old.fields).orderId!==b.id){
-          if(seatChange==='paid')throw new RegionQuotaError('Kunci kursi tidak tersedia. Segarkan booking sebelum menerima pembayaran.');
-          continue;
-        }
-        if(seatChange==='paid'){
-          writes.push(this.versionedWrite('seat_locks',id,{...fromFsFields(old.fields),status:'paid',holdExpiresAt:'2099-12-31T23:59:59.000Z',updatedAt:new Date().toISOString()},old));
-        }else if(old.updateTime){
-          writes.push({delete:this.docResourceName('seat_locks',id),currentDocument:{updateTime:old.updateTime}});
-        }
-      }
-    }
-    // One atomic commit: one booking write, plus only necessary locks/ledger/
-    // wallets/audit. Fence protects against other Workers' full-state writes.
-    writes.push(this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},scope.fence));
-    await this.commitWrites(writes,token);
-    this.bookingActionScopes.delete(next);
-    this.lastKnownDocs.delete('bookings/'+b.id);
-    if(b.busId)this.lastKnownDocs.delete('buses/'+b.busId);
-    if(b.commissionDebit?.bossId)this.lastKnownDocs.delete('bosses/'+b.commissionDebit.bossId);
+  async saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta):Promise<void>{
+    const d=this.bookingActionScopes.get(next),b=next.bookings.find(x=>x.bookingCode===meta.bookingCode);
+    if(!d?.name||!d.updateTime||!b)throw new RegionQuotaError('Snapshot booking tidak valid.');
+    // Exactly ONE Firestore document write. Version precondition prevents
+    // simultaneous CASH/TRANSFER/TOLAK from overwriting each other.
+    await this.commitWrites([{update:{name:d.name,fields:toFsFields(cleanPlain(b) as unknown as Record<string,unknown>)},currentDocument:{updateTime:d.updateTime}}],await this.getToken());
+    this.bookingActionScopes.delete(next);this.lastKnownDocs.delete('bookings/'+b.id);
   }
   async readBusById(id:string):Promise<BusUnit|null>{
     return await this.getDoc('buses',id,await this.getToken()) as unknown as BusUnit|null;
@@ -1092,6 +968,7 @@ export class FirestoreRestStore implements StoreAdapter {
   async readState(scope:'full'|'identity'|'public'='full'):Promise<StoreData>{
     const token=await this.getToken();
     const full=scope==='full';
+    const versions=new Map<string,FsDocument>();
     const fence=full?await this.readVersioned('bus_state_fence','global',token):null;
     const [
       routesRaw,
@@ -1112,7 +989,7 @@ export class FirestoreRestStore implements StoreAdapter {
       this.listCollection('buses', token),
       scope==='public'?Promise.resolve([]):this.listCollection('bosses', token),
       full?this.listCollection('drivers', token):Promise.resolve([]),
-      full?this.listCollection('bookings', token):Promise.resolve([]),
+      full?this.listCollection('bookings', token,false,versions):Promise.resolve([]),
       full?this.listCollection('boss_topups', token):Promise.resolve([]),
       full?this.listCollection('wallet_transactions', token):Promise.resolve([]),
       full?this.listCollection('payment_qr', token):Promise.resolve([]),
@@ -1201,6 +1078,7 @@ export class FirestoreRestStore implements StoreAdapter {
     if(afterFence?.updateTime!==fence?.updateTime)throw new RegionQuotaError('Data berubah saat dibaca; coba lagi.');
     this.stateFences.set(hydrated,fence);
     this.bookingBaselines.set(hydrated,new Map(hydrated.bookings.map(b=>[b.id,cleanPlain(b)])));
+    this.bookingVersions.set(hydrated,versions);
     return hydrated;
   }
 
@@ -1260,7 +1138,16 @@ export class FirestoreRestStore implements StoreAdapter {
     this.stageCollectionWrites('buses', next.buses as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
     this.stageCollectionWrites('bosses', next.bosses as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
     this.stageCollectionWrites('drivers', next.drivers as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
-    this.stageCollectionWrites('bookings', next.bookings as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    // Never rewrite unchanged bookings from a stale full-state read.
+    // Every changed booking uses the version observed in this snapshot.
+    const versions=this.bookingVersions.get(next)??new Map<string,FsDocument>();
+    for(const b of next.bookings){
+      const prior=baseline.get(b.id);
+      if(prior&&JSON.stringify(cleanPlain(prior))===JSON.stringify(cleanPlain(b)))continue;
+      const old=versions.get(b.id);
+      if(prior&&!old)throw new RegionQuotaError('Versi booking tidak tersedia; muat ulang.');
+      writes.push(this.versionedWrite('bookings',b.id,cleanPlain(b) as unknown as Record<string,unknown>,old??null));
+    }
     this.stageCollectionWrites('boss_topups', next.bossTopups as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
     this.stageCollectionWrites(
       'wallet_transactions',
@@ -1351,141 +1238,6 @@ export class FirestoreRestStore implements StoreAdapter {
       () => undefined,
     );
     return next;
-  }
-
-  private seatLockDocId(routeId: string, date: string, departureTime: string, seat: number): string {
-    return `${safeDocId(routeId)}__${date}__${departureTime.replace(':', '')}__S${seat}`;
-  }
-
-  async acquireSeatLocks(
-    params: SeatLockAcquireParams,
-  ): Promise<{ ok: true } | { ok: false; conflictedSeats: number[] }> {
-    const token = await this.getToken();
-    const nowMs = params.nowMs ?? Date.now();
-    const beginUrl = `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents:beginTransaction`;
-    const beginRes = await fetch(beginUrl, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ options: { readWrite: {} } }),
-    });
-    if (!beginRes.ok) {
-      const txt = await beginRes.text().catch(() => '');
-      throw new Error(`Firestore beginTransaction failed (${beginRes.status}): ${txt.slice(0, 200)}`);
-    }
-    const { transaction } = (await beginRes.json()) as { transaction: string };
-    const rollback = async () => {
-      await fetch(`https://firestore.googleapis.com/v1/${this.dbRootPath}/documents:rollback`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transaction }),
-      }).catch(() => undefined);
-    };
-
-    try {
-      const docNames = params.seatNumbers.map((seat) =>
-        this.docResourceName(
-          'seat_locks',
-          this.seatLockDocId(params.routeId, params.date, params.departureTime, seat),
-        ),
-      );
-      const batchGetRes = await fetch(
-        `https://firestore.googleapis.com/v1/${this.dbRootPath}/documents:batchGet`,
-        {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ documents: docNames, transaction }),
-        },
-      );
-      if (!batchGetRes.ok) {
-        throw new Error(`Firestore batchGet failed (${batchGetRes.status})`);
-      }
-
-      const textBody = await batchGetRes.text();
-      const parsedResponses = JSON.parse(textBody) as Array<{
-        found?: FsDocument;
-        missing?: string;
-      }>;
-
-      const conflicts: number[] = [];
-      const existingUpdateTimes = new Map<string, string | undefined>();
-      for (const entry of parsedResponses) {
-        if (entry.found?.name) {
-          const lockData = fromFsFields(entry.found.fields);
-          const seatNum = Number(lockData.seatNumber);
-          const status = String(lockData.status || 'pending');
-          const expMs = new Date(String(lockData.holdExpiresAt || '')).getTime();
-          if (status === 'paid' || (status === 'pending' && Number.isFinite(expMs) && expMs > nowMs)) {
-            if (Number.isInteger(seatNum)) conflicts.push(seatNum);
-          } else {
-            existingUpdateTimes.set(entry.found.name, entry.found.updateTime);
-          }
-        }
-      }
-
-      if (conflicts.length > 0) {
-        await rollback();
-        return { ok: false, conflictedSeats: conflicts.sort((a, b) => a - b) };
-      }
-
-      const nowIso = new Date(nowMs).toISOString();
-      const writes = params.seatNumbers.map((seat) => {
-        const docId = this.seatLockDocId(params.routeId, params.date, params.departureTime, seat);
-        const name = this.docResourceName('seat_locks', docId);
-        const existingUt = existingUpdateTimes.get(name);
-        return {
-          update: {
-            name,
-            fields: toFsFields({
-              id: docId,
-              routeId: params.routeId,
-              date: params.date,
-              departureTime: params.departureTime,
-              seatNumber: seat,
-              orderId: params.orderId,
-              status: 'pending',
-              holdExpiresAt: params.holdExpiresAt,
-              updatedAt: nowIso,
-            }),
-          },
-          currentDocument: existingUt ? { updateTime: existingUt } : { exists: false },
-        };
-      });
-
-      await this.commitWrites(writes, token, transaction);
-      return { ok: true };
-    } catch (err) {
-      await rollback();
-      const status = (err as Error & { statusCode?: number }).statusCode;
-      if (status === 409 || status === 400) {
-        return { ok: false, conflictedSeats: [...params.seatNumbers] };
-      }
-      throw err;
-    }
-  }
-
-  async markSeatLocksPaid(params: {routeId:string;date:string;departureTime:string;seatNumbers:number[];orderId:string}):Promise<void>{
-    const token=await this.getToken();
-    const writes:Array<Record<string,unknown>>=[];
-    for(const seat of params.seatNumbers){
-      const id=this.seatLockDocId(params.routeId,params.date,params.departureTime,seat);
-      const old=await this.readVersioned('seat_locks',id,token);
-      if(!old)continue;
-      const fields=fromFsFields(old.fields);
-      if(fields.orderId!==params.orderId)throw new RegionQuotaError('Kursi sudah dipakai pesanan lain.');
-      writes.push(this.versionedWrite('seat_locks',id,{...fields,status:'paid',holdExpiresAt:'2099-12-31T23:59:59.000Z',updatedAt:new Date().toISOString()},old));
-    }
-    await this.commitWrites(writes,token);
-  }
-  async releaseSeatLocks(params:SeatLockReleaseParams):Promise<void>{
-    const token=await this.getToken();
-    const writes:Array<Record<string,unknown>>=[];
-    for(const seat of params.seatNumbers){
-      const id=this.seatLockDocId(params.routeId,params.date,params.departureTime,seat);
-      const old=await this.readVersioned('seat_locks',id,token);
-      if(!old|| (params.orderId&&fromFsFields(old.fields).orderId!==params.orderId))continue;
-      writes.push({delete:this.docResourceName('seat_locks',id),currentDocument:{updateTime:old.updateTime}});
-    }
-    await this.commitWrites(writes,token);
   }
 
   async saveBackupPayload(backupId: string, jsonText: string,snapshot?:StoreData): Promise<void> {

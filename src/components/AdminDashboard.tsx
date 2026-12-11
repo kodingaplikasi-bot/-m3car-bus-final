@@ -91,7 +91,6 @@ const NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboa
   { id: 'buses', label: 'Manajemen Bus', icon: Bus },
   { id: 'pricing', label: 'Manajemen Harga', icon: DollarSign },
   { id: 'bosses', label: 'Manajemen Bos Bus', icon: Users },
-  { id: 'qr', label: 'QRIS Top-up Pusat', icon: QrCode },
   { id: 'transactions', label: 'Transaksi & Pemulihan', icon: Search },
   { id: 'reports', label: 'Laporan PDF', icon: FileText },
   { id: 'settings', label: 'Pengaturan Umum', icon: Settings },
@@ -303,15 +302,6 @@ export default function AdminDashboard({
                 onOpenTicket={onOpenTicket}
               />
             )}
-            {activeTab === 'qr' && (
-              <QrManagementSection
-                token={token}
-                overview={overview}
-                busy={busy}
-                onMutate={runMutation}
-                onToast={setToast}
-              />
-            )}
             {activeTab === 'transactions' && (
               <TransactionsRecoverySection
                 overview={overview}
@@ -393,8 +383,6 @@ function OverviewSection({
   overview: AdminOverviewResponse;
   onOpenTicket: (b: BookingRecord) => void;
 }) {
-  const pendingCommission = overview.allTransactions.filter(b => b.paymentStatus === 'pending' && b.commissionDebit && !b.commissionDebit.refunded).reduce((sum,b) => sum + (b.commissionDebit?.amount ?? 0),0);
-  const fleetBalance = overview.buses.reduce((sum,b) => sum + (b.walletBalance ?? 0),0);
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
@@ -408,21 +396,20 @@ function OverviewSection({
           </p>
         </div>
         <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
-          <p className="text-xs text-slate-400">Total Komisi Terpotong M3CAR</p>
+          <p className="text-xs text-slate-400">Komisi Tiket Lunas M3CAR</p>
           <p className="mt-1 font-display text-2xl font-bold text-orange-400 tabular-nums">
-            {formatRupiah(overview.totals.commissionTotal + pendingCommission)}
+            {formatRupiah(overview.totals.commissionTotal)}
           </p>
           <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
             Komisi lunas {formatRupiah(overview.totals.commissionTotal)} · {overview.pricing.m3carCommissionType === 'percent'
               ? `Tarif komisi ${overview.pricing.m3carCommissionValue}%`
               : `Komisi tetap ${formatRupiah(overview.pricing.m3carCommissionValue)}/kursi`}
           </p>
-          <p className="text-[11px] text-amber-300">Potongan otomatis booking belum bayar: {formatRupiah(pendingCommission)} (dikembalikan jika hangus)</p>
         </div>
         <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
-          <p className="text-xs text-slate-400">Saldo Top-up Armada BOS</p>
+          <p className="text-xs text-slate-400">Pendapatan Bersih Armada BOS</p>
           <p className="mt-1 font-display text-2xl font-bold text-emerald-400 tabular-nums">
-            {formatRupiah(fleetBalance)}
+            {formatRupiah(overview.totals.netBossBalance)}
           </p>
           <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
             {overview.bosses.filter((b) => b.active).length} akun bos aktif
@@ -447,7 +434,7 @@ function OverviewSection({
               Transaksi Tiket Terbaru ({overview.recentBookings.length})
             </h2>
             <p className="text-xs text-slate-400">
-              Kode booking tersedia sejak reservasi. Komisi dipotong sekali; tiket belum bayar bukan pendapatan penjualan.
+              Kode booking tersedia sejak reservasi. Komisi dicatat pada laporan; tiket belum bayar bukan pendapatan penjualan.
             </p>
           </div>
         </div>
@@ -1293,9 +1280,6 @@ function BusUnitCard({
   onMutate: (url: string, method: 'POST' | 'PUT' | 'DELETE', body: unknown, msg: string) => Promise<unknown>;
 }) {
   const [draft, setDraft] = useState<BusUnit>(bus);
-  const [walletDir, setWalletDir] = useState<'credit' | 'debit'>('credit');
-  const [walletAmount, setWalletAmount] = useState('100000');
-  const [walletDesc, setWalletDesc] = useState('');
 
   useEffect(() => {
     setDraft(bus);
@@ -1309,9 +1293,7 @@ function BusUnitCard({
           <p className="text-xs text-slate-300">Berangkat: {draft.schedules.filter(s=>s.active).map(s=>s.time).join(', ')} WIB</p>
           <p className="text-xs text-slate-400 tabular-nums">
             {draft.poName||'-'} · {draft.vehicleCode||draft.codeNumber} · {draft.seatCount} Kursi ({draft.seatLayout}) ·{' '}
-            <span className="font-mono font-semibold text-emerald-400">
-              Saldo: {formatRupiah(bus.walletBalance ?? 0)}
-            </span>
+
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -1446,61 +1428,6 @@ function BusUnitCard({
 
       <div className="space-y-2"><p className="text-xs text-slate-300">Jam keberangkatan (WIB)</p>{draft.schedules.map((s,i)=><div key={i} className="flex gap-2 items-center"><input type="time" value={s.time} className="bg-slate-900 text-white rounded p-2" onChange={e=>setDraft(old=>({...old,schedules:old.schedules.map((v,j)=>j===i?{...v,time:e.target.value,label:e.target.value+' WIB'}:v)}))}/><label className="text-xs"><input type="checkbox" checked={s.active} onChange={e=>setDraft(old=>({...old,schedules:old.schedules.map((v,j)=>j===i?{...v,active:e.target.checked}:v)}))}/> Aktif</label></div>)}</div>
 
-      {/* Per-Bus Wallet Adjustment Control */}
-      <div className="border-t border-white/10 pt-3 flex flex-wrap items-end gap-2">
-        <div className="w-full sm:w-32">
-          <label className="block text-[10px] text-slate-400 mb-1">Aksi Saldo Unit</label>
-          <select
-            value={walletDir}
-            onChange={(e) => setWalletDir(e.target.value === 'debit' ? 'debit' : 'credit')}
-            className="min-h-[36px] w-full rounded-lg border border-white/15 bg-slate-900 px-2 text-xs text-white"
-          >
-            <option value="credit">+ Tambah Saldo</option>
-            <option value="debit">- Potong Saldo</option>
-          </select>
-        </div>
-        <div className="w-full sm:w-36">
-          <label className="block text-[10px] text-slate-400 mb-1">Nominal (Rp)</label>
-          <input
-            type="number"
-            min={1000}
-            step={1000}
-            value={walletAmount}
-            onChange={(e) => setWalletAmount(e.target.value)}
-            className="min-h-[36px] w-full rounded-lg border border-white/15 bg-slate-900 px-2.5 text-xs text-white tabular-nums font-mono"
-          />
-        </div>
-        <div className="flex-1 min-w-[160px]">
-          <label className="block text-[10px] text-slate-400 mb-1">Catatan Audit Penyesuaian</label>
-          <input
-            type="text"
-            value={walletDesc}
-            onChange={(e) => setWalletDesc(e.target.value)}
-            placeholder="Misal: Koreksi setoran / pencairan armada"
-            className="min-h-[36px] w-full rounded-lg border border-white/15 bg-slate-900 px-2.5 text-xs text-white"
-          />
-        </div>
-        <button
-          type="button"
-          disabled={busy || walletDesc.trim().length < 3 || (Number(walletAmount) || 0) <= 0}
-          onClick={async () => {
-            const ok = await onMutate(
-              `/api/admin/buses/${encodeURIComponent(bus.id)}/wallet-adjust`,
-              'POST',
-              {
-                direction: walletDir,
-                amount: Number(walletAmount) || 0,
-                description: walletDesc.trim(),
-              },
-              `Saldo ${bus.name} berhasil disesuaikan (${walletDir === 'credit' ? '+' : '-'}${formatRupiah(Number(walletAmount) || 0)}).`,
-            );
-            if (ok) setWalletDesc('');
-          }}
-          className="min-h-[36px] rounded-lg bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
-        >
-          Terapkan Saldo
-        </button>
-      </div>
     </div>
   );
 }
@@ -1977,12 +1904,7 @@ function BossesSection({
                       {summary?.busCount ?? 0} Bus · {summary?.bookingCount ?? 0} Trx
                     </p>
                   </div>
-                  <div>
-                    <p className="text-slate-400">Dompet Bos</p>
-                    <p className="font-mono font-semibold text-sky-300 tabular-nums">
-                      {formatRupiah(boss.walletBalance ?? 0)}
-                    </p>
-                  </div>
+
                   <div>
                     <p className="text-slate-400">Penjualan Kotor</p>
                     <p className="font-mono font-semibold text-white tabular-nums">
@@ -2118,187 +2040,6 @@ function BossesSection({
         </div>
       </div>
 
-      {/* Top-Up Verification Queue */}
-      <div className="rounded-2xl border border-white/10 bg-[#111827] overflow-hidden">
-        <div className="border-b border-white/10 px-4 py-3 flex items-center justify-between gap-2">
-          <div>
-            <h3 className="font-display text-sm font-bold text-white flex items-center gap-2">
-              <Wallet className="h-4 w-4 text-emerald-400" />
-              <span>Antrean Verifikasi Isi Saldo (Top-Up) Armada ({overview.bossTopups.length})</span>
-            </h3>
-            <p className="text-xs text-slate-400">
-              Saldo bus hanya bertambah setelah pembayaran diverifikasi Gateway Midtrans atau disetujui Admin
-            </p>
-          </div>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-white/10 bg-slate-900/60 text-slate-400">
-              <tr>
-                <th className="px-4 py-2.5">ID & Waktu</th>
-                <th className="px-4 py-2.5">Mitra & Unit Bus</th>
-                <th className="px-4 py-2.5">Metode & Ref</th>
-                <th className="px-4 py-2.5 text-right">Nominal</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5 text-right">Tindakan Admin</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/10">
-              {overview.bossTopups.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-slate-400">
-                    Belum ada permintaan top-up saldo dari mitra Bos Bus.
-                  </td>
-                </tr>
-              ) : (
-                overview.bossTopups.map((t) => (
-                  <tr key={t.id} className="hover:bg-slate-900/40">
-                    <td className="px-4 py-2.5 font-mono">
-                      <p className="text-orange-300 font-semibold">{t.id}</p>
-                      <p className="text-[10px] text-slate-400">
-                        {new Date(t.createdAt).toLocaleString('id-ID')}
-                      </p>
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <p className="font-semibold text-white">{t.busName || '-'}</p>
-                      <p className="text-[11px] text-slate-400">{t.ownerEmail}</p>
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <p className="text-slate-200">{t.method}</p>
-                      <p className="text-[10px] font-mono text-slate-400">
-                        {t.payerReference ? `Ref: ${t.payerReference}` : t.note || '-'}
-                      </p>
-                      {t.proofDataUrl ? (
-                        <details className="mt-2">
-                          <summary className="cursor-pointer text-orange-300 font-bold">Lihat bukti bayar</summary>
-                          <img src={t.proofDataUrl} alt={`Bukti ${t.id}`} className="mt-2 w-72 max-w-none rounded border border-white/15 object-contain" />
-                        </details>
-                      ) : <p className="text-amber-300">Belum kirim bukti</p>}
-                    </td>
-                    <td className="px-4 py-2.5 text-right font-mono font-bold text-emerald-400 tabular-nums whitespace-nowrap">
-                      {formatRupiah(t.amount)}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <span
-                        className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                          t.status === 'paid'
-                            ? 'bg-emerald-500/20 text-emerald-300'
-                            : t.status === 'pending'
-                              ? 'bg-amber-500/20 text-amber-300'
-                              : 'bg-red-500/20 text-red-300'
-                        }`}
-                      >
-                        {t.status}
-                      </span>
-                    </td>
-                    <td className="px-4 py-2.5 text-right">
-                      {t.status === 'pending' ? (
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={busy || !t.proofDataUrl || !t.proofSubmittedAt || !t.payerReference}
-                            onClick={() => {
-                              if (!window.confirm('Pastikan dana ' + formatRupiah(t.amount) + ' benar-benar diterima untuk top-up ' + t.id + '. Sahkan saldo?')) return;
-                              void onMutate(
-                                `/api/admin/topups/${encodeURIComponent(t.id)}/verify`,
-                                'POST',
-                                { decision: 'paid', note: 'Disetujui Admin setelah pengecekan mutasi' },
-                                `Top-up ${t.id} disetujui (PAID) dan saldo bus ditambah.`,
-                              );
-                            }}
-                            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-[11px] font-bold text-white hover:bg-emerald-500 disabled:opacity-40"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            <span>Setujui PAID</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() =>
-                              onMutate(
-                                `/api/admin/topups/${encodeURIComponent(t.id)}/verify`,
-                                'POST',
-                                { decision: 'failed', reason: 'Bukti tidak valid atau dana tidak masuk' },
-                                `Top-up ${t.id} ditolak.`,
-                              )
-                            }
-                            className="inline-flex min-h-[32px] items-center gap-1 rounded-lg bg-red-600/25 px-2.5 text-[11px] font-semibold text-red-200 hover:bg-red-600/40"
-                          >
-                            <XCircle className="h-3.5 w-3.5" />
-                            <span>Tolak</span>
-                          </button>
-                        </div>
-                      ) : (
-                        <span className="text-[11px] text-slate-400">
-                          {t.verifiedBy || 'Selesai'}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Global Bus Wallet Ledger */}
-      <div className="rounded-2xl border border-white/10 bg-[#111827] overflow-hidden">
-        <div className="border-b border-white/10 px-4 py-3">
-          <h3 className="font-display text-sm font-bold text-white">
-            Buku Besar Mutasi Saldo Semua Armada ({overview.walletTransactions.length})
-          </h3>
-        </div>
-        <div className="overflow-x-auto max-h-72">
-          <table className="w-full text-left text-xs">
-            <thead className="border-b border-white/10 bg-slate-900/60 text-slate-400">
-              <tr>
-                <th className="px-4 py-2.5">Waktu & Bus</th>
-                <th className="px-4 py-2.5">Keterangan & Aktor</th>
-                <th className="px-4 py-2.5 text-right">Mutasi</th>
-                <th className="px-4 py-2.5 text-right">Saldo Akhir</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/10">
-              {overview.walletTransactions.length === 0 ? (
-                <tr>
-                  <td colSpan={4} className="px-4 py-6 text-center text-slate-400">
-                    Belum ada mutasi saldo yang tercatat.
-                  </td>
-                </tr>
-              ) : (
-                overview.walletTransactions.slice(0, 60).map((wt) => (
-                  <tr key={wt.id} className="hover:bg-slate-900/40">
-                    <td className="px-4 py-2.5">
-                      <p className="font-semibold text-white">{wt.busName || wt.busId}</p>
-                      <p className="text-[10px] font-mono text-slate-400">
-                        {new Date(wt.createdAt).toLocaleString('id-ID')}
-                      </p>
-                    </td>
-                    <td className="px-4 py-2.5">
-                      <p className="text-slate-200">{wt.description}</p>
-                      <p className="text-[10px] font-mono text-slate-400">
-                        {wt.type} · {wt.actor}
-                      </p>
-                    </td>
-                    <td
-                      className={`px-4 py-2.5 text-right font-mono font-bold tabular-nums whitespace-nowrap ${
-                        wt.direction === 'credit' ? 'text-emerald-400' : 'text-orange-300'
-                      }`}
-                    >
-                      {wt.direction === 'credit' ? '+' : '-'}
-                      {formatRupiah(wt.amount)}
-                    </td>
-                    <td className="px-4 py-2.5 text-right font-mono tabular-nums text-white whitespace-nowrap">
-                      {formatRupiah(wt.balanceAfter)}
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
     </div>
   );
 }
@@ -2569,466 +2310,6 @@ function SettingsSection({
 
 /* ============================================================================
  * 6. MANAJEMEN QR PEMBAYARAN SECTION
- * ========================================================================== */
-function QrManagementSection({
-  token,
-  overview,
-  busy,
-  onMutate,
-  onToast,
-}: {
-  token: string;
-  overview: AdminOverviewResponse;
-  busy: boolean;
-  onMutate: (url: string, method: 'POST' | 'PUT' | 'DELETE', body: unknown, msg: string) => Promise<unknown>;
-  onToast: (t: { type: 'ok' | 'err'; text: string } | null) => void;
-}) {
-  const [label, setLabel] = useState('');
-  const [qrPayload, setQrPayload] = useState('');
-  const [sourceType, setSourceType] = useState<'manual' | 'camera' | 'upload'>('manual');
-  const [previewUrl, setPreviewUrl] = useState('');
-  const [verifiedPayload, setVerifiedPayload] = useState<string | null>(null);
-  const [scannerOpen, setScannerOpen] = useState(false);
-  const [bank,setBank]=useState({bankName:'',accountNumber:'',accountHolder:''});
-  const [bankReady,setBankReady]=useState(false);
-  const [bankBusy,setBankBusy]=useState(false);
-  const [bankError,setBankError]=useState('');
-  useEffect(()=>{
-    let alive=true;
-    void (async()=>{try{
-      const res=await fetch('/api/admin/topup-bank',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
-      if(!res.ok)throw Error('Rekening Admin Pusat gagal dimuat.');
-      const result=await res.json();
-      if(alive){setBank(result.bank??{bankName:'',accountNumber:'',accountHolder:''});setBankReady(true);setBankError('');}
-    }catch(e){if(alive)setBankError(e instanceof Error?e.message:'Gagal memuat rekening.');}})();
-    return()=>{alive=false;};
-  },[token]);
-  const saveBank=async(clear=false)=>{
-    if(!bankReady||bankBusy)return;
-    if(!window.confirm(clear?'Nonaktifkan rekening transfer BOS?':'Pastikan rekening ini benar-benar rekening penerima resmi Admin Pusat. Simpan?'))return;
-    setBankBusy(true);setBankError('');
-    try{
-      const res=await fetch('/api/admin/topup-bank',{method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(clear?{clear:true}:bank)});
-      const result=await res.json();
-      if(!res.ok)throw Error(result.error||'Gagal menyimpan rekening.');
-      setBank(result.bank??{bankName:'',accountNumber:'',accountHolder:''});
-      onToast({type:'ok',text:clear?'Rekening transfer dinonaktifkan.':'Rekening resmi tersimpan dan otomatis tampil di BOS.'});
-    }catch(e){setBankError(e instanceof Error?e.message:'Gagal menyimpan rekening.');}finally{setBankBusy(false);}
-  };
-
-  const activeQr = overview.activePaymentQr;
-  const [activeQrUrl, setActiveQrUrl] = useState('');
-
-  useEffect(() => {
-    if (!activeQr?.qrPayload) {
-      setActiveQrUrl('');
-      return;
-    }
-    let alive = true;
-    QRCode.toDataURL(activeQr.qrPayload, {
-      width: 220,
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: { dark: '#0B1120', light: '#FFFFFF' },
-    })
-      .then((u) => {
-        if (alive) setActiveQrUrl(u);
-      })
-      .catch(() => {
-        if (alive) setActiveQrUrl('');
-      });
-    return () => {
-      alive = false;
-    };
-  }, [activeQr?.qrPayload]);
-
-  useEffect(() => {
-    const trimmed = qrPayload.trim();
-    setVerifiedPayload(null);
-    if (trimmed.length < 4) {
-      setPreviewUrl('');
-      return;
-    }
-    let alive = true;
-    QRCode.toDataURL(trimmed, {
-      width: 220,
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: { dark: '#0B1120', light: '#FFFFFF' },
-    })
-      .then((u) => {
-        if (alive) setPreviewUrl(u);
-      })
-      .catch(() => {
-        if (alive) setPreviewUrl('');
-      });
-    return () => {
-      alive = false;
-    };
-  }, [qrPayload]);
-
-  const handleTestVerifyQr = async (): Promise<boolean> => {
-    const trimmed = qrPayload.trim();
-    if (trimmed.length < 4) {
-      onToast({ type: 'err', text: 'Masukkan atau pindai isi QR pembayaran terlebih dahulu.' });
-      return false;
-    }
-    try {
-      const canvas = document.createElement('canvas');
-      await QRCode.toCanvas(canvas, trimmed, { width: 280, margin: 3, errorCorrectionLevel: 'M' });
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) throw new Error('Canvas tidak tersedia');
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const decoded = jsQR(imgData.data, imgData.width, imgData.height);
-      if (!decoded || decoded.data !== trimmed) {
-        setVerifiedPayload(null);
-        onToast({ type: 'err', text: 'Pengujian gagal: QR tidak terbaca identik saat dipindai ulang.' });
-        return false;
-      }
-      setVerifiedPayload(decoded.data);
-      onToast({
-        type: 'ok',
-        text: `Pengujian QR berhasil! Kode terbaca valid (${decoded.data.length} karakter) dan siap diaktifkan.`,
-      });
-      return true;
-    } catch {
-      setVerifiedPayload(null);
-      onToast({ type: 'err', text: 'Gagal menguji QR pembayaran.' });
-      return false;
-    }
-  };
-
-  const handleSaveQr = async (activateImmediately: boolean) => {
-    const trimmed = qrPayload.trim();
-    if (label.trim().length < 2 || trimmed.length < 4) {
-      onToast({ type: 'err', text: 'Label QR dan isi data QR wajib diisi.' });
-      return;
-    }
-    const isVerified = verifiedPayload === trimmed || (activateImmediately && await handleTestVerifyQr());
-    if (activateImmediately && !isVerified) return;
-    if (activateImmediately && !window.confirm('Pastikan QRIS ini milik rekening/merchant resmi Admin Pusat. Aktifkan untuk top-up BOS?')) return;
-    const ok = await onMutate(
-      '/api/admin/payment-qr',
-      'POST',
-      {
-        label: label.trim(),
-        qrPayload: trimmed,
-        sourceType,
-        verified: isVerified,
-        activateImmediately,
-      },
-      activateImmediately
-        ? `QR "${label.trim()}" diverifikasi dan langsung aktif untuk transaksi baru.`
-        : `Draft QR "${label.trim()}" berhasil disimpan ke riwayat.`,
-    );
-    if (ok) {
-      setLabel('');
-      setQrPayload('');
-      setVerifiedPayload(null);
-    }
-  };
-
-  return (
-    <div className="space-y-5">
-      <section className="rounded-2xl border border-white/10 bg-[#111827] p-4 space-y-3">
-        <h2 className="font-bold text-white">REKENING ISI SALDO BOS</h2>
-        <p className="text-xs text-slate-300">Isi rekening resmi Admin Pusat. BOS Armada akan melihat rekening ini di menu Isi Saldo. Perubahan tidak menambah atau mengurangi saldo.</p>
-        <form onSubmit={e=>{e.preventDefault();void saveBank();}} className="grid gap-3 sm:grid-cols-3">
-          <label className="text-xs text-slate-300">Nama Bank<input required disabled={!bankReady||bankBusy} maxLength={80} value={bank.bankName} onChange={e=>setBank(b=>({...b,bankName:e.target.value}))} placeholder="Nama bank" className="mt-1 w-full rounded-xl bg-slate-900 border border-white/15 p-3 text-white"/></label>
-          <label className="text-xs text-slate-300">Nomor Rekening<input required disabled={!bankReady||bankBusy} inputMode="numeric" pattern="[0-9]{5,30}" maxLength={30} value={bank.accountNumber} onChange={e=>setBank(b=>({...b,accountNumber:e.target.value.replace(/[^0-9]/g,'')}))} placeholder="Nomor rekening" className="mt-1 w-full rounded-xl bg-slate-900 border border-white/15 p-3 font-mono text-white"/></label>
-          <label className="text-xs text-slate-300">Atas Nama<input required disabled={!bankReady||bankBusy} maxLength={100} value={bank.accountHolder} onChange={e=>setBank(b=>({...b,accountHolder:e.target.value}))} placeholder="Nama pemilik rekening" className="mt-1 w-full rounded-xl bg-slate-900 border border-white/15 p-3 text-white"/></label>
-          <button type="submit" disabled={!bankReady||bankBusy} className="rounded-xl bg-orange-500 p-3 text-xs font-bold text-slate-950 disabled:opacity-50">SIMPAN REKENING</button>
-          <button type="button" disabled={!bankReady||bankBusy||!bank.accountNumber} onClick={()=>void saveBank(true)} className="rounded-xl border border-red-500/40 p-3 text-xs text-red-300 disabled:opacity-50">NONAKTIFKAN REKENING</button>
-        </form>
-        {bankError&&<p role="alert" className="text-red-400 text-xs">{bankError}</p>}
-      </section>
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        {/* Left: Create / Scan / Upload / Verify New Payment QR */}
-        <div className="xl:col-span-6 rounded-2xl border border-white/10 bg-[#111827] p-5 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
-            <div>
-              <h2 className="font-display text-base font-bold text-white">
-                Tambah / Ganti QRIS Top-up BOS
-              </h2>
-              <p className="text-xs text-slate-400">
-                Mendukung input manual, scan kamera HP, atau unggah gambar QRIS/QR
-              </p>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setScannerOpen(true)}
-                className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-slate-800 px-3 text-xs font-semibold text-white hover:bg-slate-700"
-              >
-                <Camera className="h-3.5 w-3.5 text-orange-400" />
-                <span>Kamera / Upload QR</span>
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-3">
-            <div>
-              <label className="block text-[11px] text-slate-300 mb-1">Label QR Pembayaran</label>
-              <input
-                type="text"
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder="Contoh: QRIS Utama M3CAR Mei 2026"
-                className="min-h-[40px] w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white focus:border-orange-500 focus:outline-none"
-              />
-            </div>
-
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-[11px] text-slate-300">Data / Payload QR Code</label>
-                <span className="text-[10px] font-mono text-orange-400">
-                  Sumber: {sourceType === 'camera' ? 'Kamera HP' : sourceType === 'upload' ? 'Upload Gambar' : 'Manual'}
-                </span>
-              </div>
-              <textarea
-                rows={3}
-                value={qrPayload}
-                onChange={(e) => {
-                  setQrPayload(e.target.value);
-                  setSourceType('manual');
-                }}
-                placeholder="Tempel payload QRIS / QR manual, atau pindai lewat tombol Kamera / Upload QR..."
-                className="w-full rounded-xl border border-white/15 bg-slate-900 p-3 font-mono text-xs text-white focus:border-orange-500 focus:outline-none"
-              />
-            </div>
-
-            {previewUrl && (
-              <div className="flex flex-col sm:flex-row items-center gap-4 rounded-xl border border-white/10 bg-[#0B1120] p-3.5">
-                <div className="rounded-xl bg-white p-2.5 shrink-0">
-                  <img
-                    src={previewUrl}
-                    alt="Pratinjau QR Baru"
-                    className="h-32 w-32 object-contain"
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-                <div className="space-y-2 text-xs flex-1">
-                  <p className="font-semibold text-white">Pratinjau QR Pembayaran Baru</p>
-                  <p className="text-slate-400 leading-relaxed">
-                    Uji keterbacaan QR dan pastikan nama merchant/rekening penerima resmi sebelum diaktifkan.
-                  </p>
-                  {verifiedPayload === qrPayload.trim() ? (
-                    <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                      Terverifikasi & Siap Aktif
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={handleTestVerifyQr}
-                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 px-3 text-xs font-semibold text-sky-300 hover:bg-sky-500/30"
-                    >
-                      <QrCode className="h-3.5 w-3.5" />
-                      <span>Uji QR Sebelum Dipakai</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handleSaveQr(false)}
-                className="min-h-[42px] rounded-xl border border-white/15 bg-slate-800 px-3 text-xs font-semibold text-white hover:bg-slate-700 disabled:opacity-60"
-              >
-                Simpan Draft ke Riwayat
-              </button>
-              <button
-                type="button"
-                disabled={busy || label.trim().length < 2 || qrPayload.trim().length < 4}
-                onClick={() => handleSaveQr(true)}
-                className="min-h-[42px] rounded-xl bg-orange-500 px-3 text-xs font-bold text-slate-950 hover:bg-orange-400 disabled:opacity-50"
-              >
-                Uji & Aktifkan QRIS BOS
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Right: Current Active Payment QR */}
-        <div className="xl:col-span-6 rounded-2xl border border-white/10 bg-[#111827] p-5 space-y-4">
-          <div className="border-b border-white/10 pb-3">
-            <h2 className="font-display text-base font-bold text-white">
-              Status QR Pembayaran Aktif Saat Ini
-            </h2>
-            <p className="text-xs text-slate-400">
-              QRIS ini tampil untuk pembayaran isi saldo BOS Armada. Tidak mengubah QR booking penumpang.
-            </p>
-          </div>
-
-          {activeQr ? (
-            <div className="flex flex-col sm:flex-row items-center gap-5 rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-4">
-              {activeQrUrl && (
-                <div className="rounded-xl bg-white p-3 shrink-0">
-                  <img
-                    src={activeQrUrl}
-                    alt={activeQr.label}
-                    className="h-36 w-36 object-contain"
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              )}
-              <div className="space-y-2 text-xs flex-1 min-w-0">
-                <span className="inline-block rounded-md bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
-                  AKTIF & TERVERIFIKASI
-                </span>
-                <h3 className="font-display text-base font-bold text-white truncate">
-                  {activeQr.label}
-                </h3>
-                <p className="font-mono text-[11px] text-slate-300 break-all line-clamp-3">
-                  {activeQr.qrPayload}
-                </p>
-                <p className="text-[11px] text-slate-400">
-                  ID: {activeQr.id} · Sumber: {activeQr.sourceType}
-                </p>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() =>
-                    onMutate(
-                      `/api/admin/payment-qr/${encodeURIComponent(activeQr.id)}`,
-                      'PUT',
-                      { active: false },
-                      `QR pembayaran "${activeQr.label}" dinonaktifkan sementara.`,
-                    )
-                  }
-                  className="mt-2 min-h-[36px] rounded-lg border border-red-500/40 bg-red-600/20 px-3 text-xs font-semibold text-red-300 hover:bg-red-600/30"
-                >
-                  Nonaktifkan QR Pembayaran
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="rounded-xl border border-amber-500/30 bg-amber-950/30 p-5 text-xs text-amber-200">
-              Belum ada QR pembayaran yang aktif. Uji dan aktifkan salah satu QR di bawah atau tambah QR baru.
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* History of QR replacements */}
-      <div className="rounded-2xl border border-white/10 bg-[#111827] overflow-hidden">
-        <div className="border-b border-white/10 px-4 py-3">
-          <h3 className="font-display text-sm font-bold text-white">
-            Riwayat Pergantian QR Pembayaran ({overview.paymentQrHistory.length})
-          </h3>
-        </div>
-        <div className="divide-y divide-white/10">
-          {overview.paymentQrHistory.map((qr) => (
-            <div
-              key={qr.id}
-              className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
-            >
-              <div className="min-w-0 flex-1 space-y-0.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-white">{qr.label}</span>
-                  <span className="font-mono text-[11px] text-slate-400">{qr.id}</span>
-                  {qr.active && (
-                    <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
-                      AKTIF
-                    </span>
-                  )}
-                  {qr.verified && (
-                    <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
-                      TERVERIFIKASI
-                    </span>
-                  )}
-                </div>
-                <p className="font-mono text-[11px] text-slate-400 truncate max-w-2xl">
-                  {qr.qrPayload}
-                </p>
-                <p className="text-[11px] text-slate-500">
-                  Dibuat {new Date(qr.createdAt).toLocaleString('id-ID')} ({qr.sourceType}) oleh {qr.createdBy}
-                </p>
-              </div>
-              <div className="flex items-center gap-2">
-                {!qr.verified && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      onMutate(
-                        `/api/admin/payment-qr/${encodeURIComponent(qr.id)}`,
-                        'PUT',
-                        { verified: true },
-                        `QR "${qr.label}" ditandai terverifikasi.`,
-                      )
-                    }
-                    className="rounded-lg bg-sky-500/20 px-2.5 py-1.5 text-[11px] font-semibold text-sky-300"
-                  >
-                    Verifikasi
-                  </button>
-                )}
-                {qr.active ? (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      onMutate(
-                        `/api/admin/payment-qr/${encodeURIComponent(qr.id)}`,
-                        'PUT',
-                        { active: false },
-                        `QR "${qr.label}" dinonaktifkan.`,
-                      )
-                    }
-                    className="rounded-lg bg-red-600/20 px-3 py-1.5 text-[11px] font-semibold text-red-300"
-                  >
-                    Nonaktifkan
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() =>
-                      onMutate(
-                        `/api/admin/payment-qr/${encodeURIComponent(qr.id)}`,
-                        'PUT',
-                        { verified: true, active: true },
-                        `QR "${qr.label}" diaktifkan untuk transaksi baru.`,
-                      )
-                    }
-                    className="rounded-lg bg-emerald-600/25 px-3 py-1.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-600/40"
-                  >
-                    Aktifkan
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <QrScannerModal
-        open={scannerOpen}
-        title="Pindai atau Unggah QR Pembayaran"
-        subtitle="Gunakan kamera HP atau unggah gambar QRIS/QR untuk membaca isi QR baru"
-        onClose={() => setScannerOpen(false)}
-        onDecoded={(payload, src) => {
-          setScannerOpen(false);
-          setQrPayload(payload);
-          setSourceType(src);
-          if (!label.trim()) {
-            setLabel(`QRIS ${src === 'camera' ? 'Kamera' : 'Upload'} ${getLocalTodayDate()}`);
-          }
-          onToast({
-            type: 'ok',
-            text: `QR berhasil dibaca (${src}). Tekan "Uji QR Sebelum Dipakai" lalu aktifkan.`,
-          });
-        }}
-      />
-    </div>
-  );
-}
-
-/* ============================================================================
- * 7. PEMERIKSAAN & PEMULIHAN TRANSAKSI (NON-DESTRUCTIVE + AUDIT)
  * ========================================================================== */
 function TransactionsRecoverySection({
   overview,
@@ -3688,7 +2969,6 @@ function ReportsPdfSection({
     (s, r) => s + (r.netBusRevenue ?? r.totalPrice - (r.commissionAmount ?? 0)),
     0,
   );
-  const totalWallet = overview.bosses.reduce((s, b) => s + (b.walletBalance ?? 0), 0);
 
   const handleDownload = () => {
     const filename = downloadFinancialPdf(overview, {
@@ -3722,7 +3002,7 @@ function ReportsPdfSection({
             Generator Laporan Keuangan PDF Resmi
           </h2>
           <p className="text-xs text-slate-400">
-            Mencakup pemasukan, komisi M3CAR, pendapatan setiap bus, saldo dompet bos, serta rincian transaksi
+            Mencakup pemasukan, komisi M3CAR, pendapatan setiap bus, rincian transaksi
           </p>
         </div>
 
@@ -3806,9 +3086,9 @@ function ReportsPdfSection({
             </p>
           </div>
           <div className="rounded-xl border border-white/10 bg-[#0B1120] p-3.5">
-            <p className="text-[11px] text-slate-400">Total Saldo Bos ({previewRows.length} Trx)</p>
+            <p className="text-[11px] text-slate-400">Pendapatan Bersih ({previewRows.length} Trx)</p>
             <p className="mt-1 font-display text-lg font-bold text-sky-300 tabular-nums">
-              {formatRupiah(totalWallet)}
+              {formatRupiah(previewRows.reduce((sum,b)=>sum+(b.netBusRevenue??b.totalPrice),0))}
             </p>
           </div>
         </div>

@@ -82,11 +82,6 @@ checkoutState.pricing.extraFeeAmount=0;
 checkoutState.generalSettings.bookingEnabled=true;
 await checkoutStore.saveState(checkoutState);
 const bookingBody = {passengerName:'Uji Customer',whatsapp:'081234567890',routeId:route.id,date:'2027-01-20',departureTime:route.schedules.find(s=>s.active)!.time,seatNumbers:[1],source:'penumpang'};
-// No area is not a booking error. Insufficient verified wallet still blocks checkout.
-assert.equal((await checkout('/api/bookings','POST',undefined,bookingBody)).status,409);
-const funded = await checkoutStore.readState();
-funded.buses[0].walletBalance=250000; funded.bosses[0].walletBalance=250000;
-await checkoutStore.saveState(funded);
 assert.equal((await checkout('/api/admin/access/secondary','PUT',CENTRAL_ADMIN_EMAIL,{email:secondary,active:true,regionSlot:1,regionName:'Labuan'})).status,200);
 assert.equal((await checkout('/api/admin/access/payment','PUT',secondary,destination)).status,200);
 assert.equal((await checkout('/api/admin/access/tokens','PUT',secondary,{email:secondary,amount:45,requestId:'test-refill-1'})).status,403);
@@ -100,8 +95,8 @@ assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,0);
 assert.equal((await checkout('/api/bookings','POST',undefined,bookingBody)).status,409);
 assert.equal(order.totalPrice,100000);
 assert.equal(order.commissionAmount,10000);
-assert.equal((await checkoutStore.readState()).buses[0].walletBalance,240000);
-assert.equal((await checkoutStore.readState()).bosses[0].walletBalance,240000);
+assert.equal((await checkoutStore.readState()).buses[0].walletBalance,0);
+assert.equal((await checkoutStore.readState()).bosses[0].walletBalance,0);
 assert.equal(order.netBusRevenue,90000);
 assert.equal(order.secondaryPayment,undefined);
 assert.equal(order.secondaryPaymentEmail,undefined);
@@ -139,8 +134,8 @@ assert.equal((await checkout('/api/admin/access/tokens','PUT',CENTRAL_ADMIN_EMAI
 assert.equal((await checkoutStore.getRegionQuota(secondary)).remaining,1);
 const ledgers=(await checkoutStore.readState()).walletTransactions.filter(x=>x.referenceId===order.id);
 assert.equal(ledgers.filter(x=>x.type==='ticket_credit').length,0);
-assert.equal((await checkoutStore.readState()).buses[0].walletBalance,240000);
-assert.equal(ledgers.filter(x=>x.type==='commission_deduction').length,1);
+assert.equal((await checkoutStore.readState()).buses[0].walletBalance,0);
+assert.equal(ledgers.filter(x=>x.type==='commission_deduction').length,0);
 console.log('PASS: booking code before payment, cash confirmation, assigned conductor and no double credit');
 
 const regions = new MemoryStore();
@@ -237,15 +232,15 @@ try{
  assert.equal((await doorCall('/api/conductor/checkin','POST',conductor,{code:b.bookingCode,paymentMethod:'TRANSFER'})).status,409);
  const later=(await (await doorCall('/api/bookings','POST',undefined,{...body,seatNumbers:[3]})).json()).booking;
  assert.ok(later.bookingCode);
- assert.equal((await doorStore.readState()).buses[0].walletBalance,236500);
+ assert.equal((await doorStore.readState()).buses[0].walletBalance,250000);
  Date.now=()=>Date.parse('2027-01-20T08:30:00+07:00');
  await doorCall('/api/seats?routeId='+doorRoute.id+'&date=2027-01-20&time=08:45','GET');
  const expired=(await doorStore.readState()).bookings.find(x=>x.id===later.id)!;
  assert.equal(expired.paymentStatus,'cancelled');
- assert.equal((await doorStore.readState()).buses[0].walletBalance,241000);
+ assert.equal((await doorStore.readState()).buses[0].walletBalance,250000);
  await doorCall('/api/seats?routeId='+doorRoute.id+'&date=2027-01-20&time=08:45','GET');
- assert.equal((await doorStore.readState()).buses[0].walletBalance,241000);
- assert.equal((await doorStore.readState()).walletTransactions.filter(w=>w.referenceId===later.id&&w.type==='commission_refund').length,1);
+ assert.equal((await doorStore.readState()).buses[0].walletBalance,250000);
+ assert.equal((await doorStore.readState()).walletTransactions.filter(w=>w.referenceId===later.id&&w.type==='commission_refund').length,0);
  assert.equal((await doorStore.getRegionQuota(secondary)).remaining,10);
  assert.equal((await doorCall('/api/conductor/checkin','POST',conductor,{code:later.bookingCode,paymentMethod:'CASH'})).status,403);
  const walk=await doorCall('/api/bookings','POST',conductor,{...body,seatNumbers:[3],source:'kondektur'});
@@ -260,20 +255,8 @@ console.log('PASS: two seats per WhatsApp, no new regional token deduction, expi
  const cs=await centralStore.readState(); const cb=cs.buses[0], cr=cs.routes.find(r=>r.busId===cb.id)!;
  cr.basePrice=55000;cr.segmentPrices=[];cs.pricing.extraFeeAmount=0;cs.pricing.m3carCommissionValue=10;cs.pricing.m3carCommissionType='percent';
  await centralStore.saveState(cs);
- for(let i=0;i<2;i++){
-   const t=await centralCall('/api/bos/topup','POST',CENTRAL_ADMIN_EMAIL,{busId:cb.id,amount:250000,method:'QRIS M3CAR'});assert.equal(t.status,201);const id=(await t.json()).createdTopup.id;
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,i*250000);
-   assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',outsider,{decision:'paid'})).status,403);
-   assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,409);
-   // Synthetic image header fixture, never used as real transaction evidence.
-   const png=new Uint8Array(80);png.set([137,80,78,71,13,10,26,10]);png[79]=i+1;
-   const proof='data:image/png;base64,'+Buffer.from(png).toString('base64');
-   assert.equal((await centralCall('/api/bos/topups/'+id+'/submit-proof','POST',CENTRAL_ADMIN_EMAIL,{payerReference:'TEST-RRN-'+i,proofImageDataUrl:proof,channel:'QRIS'})).status,200);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,i*250000);
-   assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,200);
-   assert.equal((await centralCall('/api/admin/topups/'+id+'/verify','POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,200);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,(i+1)*250000);
- }
+ assert.equal((await centralCall('/api/bos/topup','POST',CENTRAL_ADMIN_EMAIL,{busId:cb.id,amount:250000})).status,410);
+ assert.equal((await centralCall('/api/admin/topups/OLD/verify','POST',CENTRAL_ADMIN_EMAIL,{decision:'paid'})).status,410);
  const originalNow=Date.now;
  try{
    Date.now=()=>Date.parse('2027-01-20T00:00:00+07:00');
@@ -281,7 +264,7 @@ console.log('PASS: two seats per WhatsApp, no new regional token deduction, expi
    const req={passengerName:'Uji Pusat',whatsapp:'081234567888',routeId:cr.id,date:'2027-01-20',departureTime:trip,seatNumbers:[1],source:'penumpang'};
    const res=await centralCall('/api/bookings','POST',undefined,req);const result=await res.json();assert.equal(res.status,201,JSON.stringify(result));
    const order=result.booking;assert.equal(order.paymentStatus,'pending');assert.ok(order.bookingCode);assert.equal(order.commissionAmount,5500);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,494500);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,0);
    const bview=await (await centralCall('/api/bos/overview','GET',CENTRAL_ADMIN_EMAIL)).json();assert.ok(bview.bookings.some((b:any)=>b.id===order.id));assert.equal(bview.totals.grossRevenue,0);
    const aview=await (await centralCall('/api/admin/overview','GET',CENTRAL_ADMIN_EMAIL)).json();assert.ok(aview.allTransactions.some((b:any)=>b.id===order.id));assert.equal(aview.totals.grossRevenue,0);
    const manifest=await (await centralCall('/api/conductor/manifest?routeId='+cr.id+'&date=2027-01-20&time='+trip,'GET',CENTRAL_ADMIN_EMAIL)).json();assert.ok(manifest.bookings.some((b:any)=>b.id===order.id));
@@ -293,48 +276,25 @@ console.log('PASS: two seats per WhatsApp, no new regional token deduction, expi
    assert.equal((await centralStore.readState()).bookings.find(b=>b.id===order.id)?.status,'booked');
    assert.equal((await centralCall('/api/conductor/checkin','POST',CENTRAL_ADMIN_EMAIL,{code:order.bookingCode,action:'pay',paymentMethod:'CASH'})).status,409);
    assert.equal((await centralCall('/api/conductor/checkin','POST',CENTRAL_ADMIN_EMAIL,{code:order.bookingCode,action:'checkin'})).status,200);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,494500);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,0);
    const next=await (await centralCall('/api/bookings','POST',undefined,{...req,seatNumbers:[2]})).json();assert.ok(next.booking.bookingCode);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,489000);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,0);
    assert.equal((await centralCall('/api/conductor/checkin','POST',outsider,{code:next.booking.bookingCode,action:'reject'})).status,403);
    assert.equal((await centralCall('/api/conductor/checkin','POST',CENTRAL_ADMIN_EMAIL,{code:next.booking.bookingCode,action:'reject'})).status,200);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,494500);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,0);
    assert.equal((await centralCall('/api/conductor/checkin','POST',CENTRAL_ADMIN_EMAIL,{code:next.booking.bookingCode,action:'reject'})).status,200);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,494500);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,0);
    const again=await centralCall('/api/bookings','POST',undefined,{...req,seatNumbers:[2]});assert.equal(again.status,201);
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,489000);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,0);
    Date.now=()=>Date.parse('2027-01-20T'+trip+':00+07:00');
    await centralCall('/api/seats?routeId='+cr.id+'&date=2027-01-20&time='+trip,'GET');
-   assert.equal((await centralStore.readState()).buses[0].walletBalance,494500);
-   assert.equal((await centralStore.readState()).bosses[0].walletBalance,494500);
+   assert.equal((await centralStore.readState()).buses[0].walletBalance,0);
+   assert.equal((await centralStore.readState()).bosses[0].walletBalance,0);
  }finally{Date.now=originalNow;}
- console.log('PASS: central fallback, two verified top-ups, pending order sync, prepaid commission and automatic refund');
+ console.log('PASS: central fallback, no wallet, pending order sync and cancellation');
 
- // QRIS Pusat: no demo QR in BOS; only central admin can replace it.
- assert.equal((await (await centralCall('/api/bos/overview','GET',CENTRAL_ADMIN_EMAIL)).json()).activePaymentQr,null);
- const payloadBase='00020101021153033605802ID6304';
- let crc=0xffff;
- for(const ch of new TextEncoder().encode(payloadBase)){crc^=ch<<8;for(let j=0;j<8;j++)crc=((crc&0x8000)?(crc<<1)^0x1021:crc<<1)&0xffff;}
- const qrPayload=payloadBase+crc.toString(16).padStart(4,'0').toUpperCase();
- assert.equal((await centralCall('/api/admin/payment-qr','POST',outsider,{label:'QRIS Test',qrPayload,verified:true,activateImmediately:true})).status,403);
- assert.equal((await centralCall('/api/admin/payment-qr','POST',CENTRAL_ADMIN_EMAIL,{label:'QRIS Test',qrPayload:'BADQR',verified:true,activateImmediately:true})).status,400);
- assert.equal((await centralCall('/api/admin/payment-qr','POST',CENTRAL_ADMIN_EMAIL,{label:'QRIS Test',qrPayload,verified:true,activateImmediately:true})).status,201);
- assert.equal((await (await centralCall('/api/bos/overview','GET',CENTRAL_ADMIN_EMAIL)).json()).activePaymentQr.qrPayload,qrPayload);
- console.log('PASS: verified proof required, official QRIS replacement and BOS synchronization');
-
- // Bank destination is central-only, visible to authorized BOS, and not public.
- const bankFixture={bankName:'Bank Uji',accountNumber:'000000123456',accountHolder:'Rekening Uji'};
- assert.equal((await centralCall('/api/admin/topup-bank','PUT',outsider,bankFixture)).status,403);
- assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{...bankFixture,accountNumber:'abc'})).status,400);
- assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,bankFixture)).status,200);
- assert.deepEqual((await (await centralCall('/api/bos/topup-bank','GET',CENTRAL_ADMIN_EMAIL)).json()).bank,bankFixture);
- assert.equal((await centralCall('/api/bos/topup-bank','GET')).status,401);
- assert.equal((await centralCall('/api/bos/topup-bank','GET',outsider)).status,403);
- assert.equal((await centralCall('/api/bos/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{...bankFixture,accountNumber:'111111111'})).status,405);
- assert.ok(!JSON.stringify(await (await centralCall('/api/config/public','GET')).json()).includes(bankFixture.accountNumber));
- assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{clear:true})).status,200);
- assert.equal((await (await centralCall('/api/bos/topup-bank','GET',CENTRAL_ADMIN_EMAIL)).json()).bank,null);
- console.log('PASS: official bank configuration authorization, BOS read, clear and passenger isolation');
+ assert.equal((await centralCall('/api/admin/payment-qr','POST',CENTRAL_ADMIN_EMAIL,{})).status,410);
+ assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{})).status,410);
 
  // Region service failure must not deny a verified assigned conductor or owner,
  // and cannot grant an unrelated user access.
