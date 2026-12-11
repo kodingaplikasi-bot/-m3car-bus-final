@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { formatRupiah } from '../constants/busConfig.ts';
-import { subscribePublicSync } from '../firebase.ts';
 
 type Row = {paymentMethod?:string;paymentConductorName?:string;tokenSeatsConsumed?:number;busName?:string;busPoName?:string;busVehicleCode?:string;departureTime?:string; id: string; code: string; paidAt: string; route: string; gross: number; commission: number; net: number };
 type Income = { totals: { gross: number; commission: number; net: number }; scope: string; regionName: string; regionSlot: number; tokens: {remaining:number;used:number;available:number}; rows: Row[]; checkedBookings?: {id:string;code:string;passengerName:string;route:string;seatNumbers:number[];totalPrice:number;date:string;departureTime:string;paymentStatus:string;status:string}[] };
@@ -21,9 +20,7 @@ export default function SecondaryIncome({ token, onLogout }: { token: string; on
   }, [token]);
   useEffect(() => {
     void load();
-    const unsub = subscribePublicSync(() => {if(!document.hidden)void load();});
-    const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 60000);
-    return () => { unsub(); clearInterval(timer); };
+
   }, [load]);
   const pdf = () => {
     if (!data) return;

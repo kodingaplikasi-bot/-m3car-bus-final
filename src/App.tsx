@@ -10,7 +10,6 @@ import {
   getLocalTodayDate,
   getOppositeRouteId,
 } from './constants/busConfig.ts';
-import { subscribePublicSync } from './firebase.ts';
 import type {
   BookingRecord,
   ConductorManifestResponse,
@@ -183,27 +182,6 @@ export default function App() {
   const [loadingManifest, setLoadingManifest] = useState<boolean>(false);
 
   const [activeTicket, setActiveTicket] = useState<BookingRecord | null>(null);
-  const activeTicketId=activeTicket?.id;
-  const activeTicketPending=activeTicket?.status!=='checked_in' && (activeTicket?.paymentStatus==='pending'||activeTicket?.paymentStatus==='paid'||activeTicket?.paymentStatus==='recovered');
-  useEffect(()=>{
-    if(!activeTicketId||!activeTicketPending)return;
-    let alive=true, running=false, backoffUntil=0;
-    const refresh=async()=>{
-      if(!alive||running||Date.now()<backoffUntil||document.hidden)return;
-      running=true;
-      try{
-        const r=await fetch('/api/payments/'+encodeURIComponent(activeTicketId)+'/status',{cache:'no-store'});
-        if(r.status===429||r.status===503){backoffUntil=Date.now()+120000;return;}
-        if(!r.ok)return;
-        const j=await r.json();
-        if(alive&&j.booking&&j.booking.id===activeTicketId)setActiveTicket(prev=>prev?.id===activeTicketId?j.booking:prev);
-      }catch{backoffUntil=Date.now()+60000;}finally{running=false;}
-    };
-    const unsub=subscribePublicSync(()=>void refresh());
-    const timer=setInterval(()=>{if(!document.hidden)void refresh();},60000);
-    void refresh();
-    return()=>{alive=false;unsub();clearInterval(timer);};
-  },[activeTicketId,activeTicketPending]);
   const [lookupOpen, setLookupOpen] = useState<boolean>(false);
 
   // Kemas kini portal apabila pengguna menggunakan Back/Forward
@@ -348,48 +326,12 @@ export default function App() {
     }
   }, [portalMode,busRole, fetchSeats]);
 
-  // Real-time Firestore public_sync + visibility-aware polling
-  // (Cloudflare Pages compatible)
-  useEffect(() => {
-    if(portalMode!=='bus')return;
-    const refreshLiveViews = (eventType?: string) => {
-      if(document.hidden)return;
-      if (eventType === 'config_updated') void fetchPublicConfig();
-      // Manifest already includes seat counts; do not also request public seats.
-      if (busRole === 'kondektur') {
-        if(conductorToken)void fetchManifest(conductorToken);
-      } else void fetchSeats();
-    };
-    const unsubscribeSync = subscribePublicSync((eventType) => {
-      refreshLiveViews(eventType);
-    });
-    // Realtime is primary. Slow fallback protects free-tier reads.
-    const intervalId = setInterval(() => refreshLiveViews(), 60000);
-
-    const onVisibilityOrFocus = () => {
-      if (document.visibilityState === 'visible') {
-        refreshLiveViews('config_updated');
-      }
-    };
-
-    window.addEventListener('focus', onVisibilityOrFocus);
-    document.addEventListener('visibilitychange', onVisibilityOrFocus);
-
-    return () => {
-      unsubscribeSync();
-      clearInterval(intervalId);
-      window.removeEventListener('focus', onVisibilityOrFocus);
-      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
-    };
-  }, [
-    portalMode,
-    busRole,
-    conductorToken,
-    fetchPublicConfig,
-    fetchSeats,
-    fetchManifest,
-  ]);
-
+  const openFreshTicket=async(b:BookingRecord,token:string,role:'admin'|'bos'|'conductor')=>{
+    if(!b.bookingCode)return;
+    try{const res=await fetch('/api/'+role+'/booking-detail?code='+encodeURIComponent(b.bookingCode),{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+      const j=await res.json();if(!res.ok||!j.booking)throw Error(j.error||'Detail gagal dimuat.');setActiveTicket(j.booking);
+    }catch(e){window.alert(e instanceof Error?e.message:'Detail gagal dimuat.');}
+  };
   const handleBookingSuccess = (booking: BookingRecord) => {
     setActiveTicket(booking);
 
@@ -553,9 +495,7 @@ export default function App() {
                   onRouteChange={handleRouteChange}
                   onDateChange={setDate}
                   onTimeChange={setDepartureTime}
-                  onOpenTicket={(b) => {
-                    if (isSettledBooking(b)) setActiveTicket(b);
-                  }}
+                  onOpenTicket={(b) => void openFreshTicket(b,token,'conductor')}
                   onOrderCreated={handleBookingSuccess}
                   onLogout={onLogout}
                   onTokenSync={setConductorToken}
@@ -570,9 +510,7 @@ export default function App() {
                 token={token}
                 email={email}
                 onLogout={onLogout}
-                onOpenTicket={(b) => {
-                  if (isSettledBooking(b)) setActiveTicket(b);
-                }}
+                onOpenTicket={(b) => void openFreshTicket(b,token,'bos')}
               />
             )}
           </BosAuthGate>
@@ -585,13 +523,8 @@ export default function App() {
                 token={token}
                 adminEmail={adminEmail}
                 onLogout={onLogout}
-                onConfigMutated={() => {
-                  fetchPublicConfig();
-                  fetchSeats();
-                }}
-                onOpenTicket={(b) => {
-                  if (isSettledBooking(b)) setActiveTicket(b);
-                }}
+                onConfigMutated={()=>{}}
+                onOpenTicket={(b) => void openFreshTicket(b,token,'admin')}
               />}
               </div>
             )}

@@ -126,7 +126,10 @@ export interface StoreAdapter {
   setSecondaryAdmin(record: SecondaryAdmin): Promise<void>;
   assignConductor(busId: string, email: string, actor: string): Promise<boolean>;
   readonly mode: 'firestore' | 'memory';
-  readState(): Promise<StoreData>;
+  readState(scope?: 'full'|'identity'|'public'): Promise<StoreData>;
+  readBookingByCode(code:string,markArrival?:boolean):Promise<BookingRecord|null>;
+  readBusById(id:string):Promise<BusUnit|null>;
+  readBookingPage(busId?:string,cursor?:string):Promise<{bookings:BookingRecord[];nextCursor:string|null}>;
   saveState(
     next: StoreData,
     options?: {
@@ -150,6 +153,9 @@ export interface StoreAdapter {
   readBackupPayload(backupId: string): Promise<string | null>;
 }
 
+function canMarkArrival(b:BookingRecord):boolean{
+  return !b.archived&&b.status!=='checked_in'&&(b.paymentStatus==='paid'||b.paymentStatus==='recovered'||(b.doorPayment===true&&b.paymentStatus==='pending'&&Date.parse(b.paymentHoldExpiresAt||'')>Date.now()));
+}
 export function safeDocId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'doc_item';
 }
@@ -460,8 +466,19 @@ export class MemoryStore implements StoreAdapter {
     this.data = initialData ? hydrateStore(initialData) : createCleanBootstrapStore();
   }
 
-  async readState(): Promise<StoreData> {
+  async readState(_scope?:'full'|'identity'|'public'):Promise<StoreData>{
     const data=JSON.parse(JSON.stringify(this.data)) as StoreData;this.stateRevisions.set(data,this.revision);return data;
+  }
+  async readBookingByCode(code:string,markArrival=false):Promise<BookingRecord|null>{
+    const b=this.data.bookings.find(x=>!x.archived&&x.bookingCode?.toUpperCase()===code);
+    if(!b)return null;
+    if(markArrival&&canMarkArrival(b)&&!b.arrivalRequestedAt){b.arrivalRequestedAt=new Date().toISOString();this.revision++;}
+    return cleanPlain(b);
+  }
+  async readBusById(id:string):Promise<BusUnit|null>{const b=this.data.buses.find(x=>x.id===id);return b?cleanPlain(b):null;}
+  async readBookingPage(busId?:string,cursor?:string){
+    const page=this.data.bookings.filter(b=>(!busId||b.busId===busId)&&(!cursor||b.id>cursor)).sort((a,b)=>a.id.localeCompare(b.id)).slice(0,20);
+    return {bookings:cleanPlain(page),nextCursor:page.length===20?page[19].id:null};
   }
 
   async saveState(
@@ -877,7 +894,7 @@ export class FirestoreRestStore implements StoreAdapter {
     const results: Array<Record<string, unknown>> = [];
     let pageToken = '';
     do {
-      const params = new URLSearchParams({ pageSize: '300' });
+      const params = new URLSearchParams({pageSize:collection==='bookings'?'20':'300'});
       if (pageToken) params.set('pageToken', pageToken);
       const res = await fetch(`${this.docsBaseUrl}/${collection}?${params.toString()}`, {
         headers: { Authorization: `Bearer ${token}` },
@@ -951,9 +968,46 @@ export class FirestoreRestStore implements StoreAdapter {
     }
   }
 
-  async readState(): Promise<StoreData> {
-    const token = await this.getToken();
-    const fence=await this.readVersioned('bus_state_fence','global',token);
+  // Old bookings use ORD document IDs. Exact indexed lookup avoids migration.
+  async readBookingByCode(code:string,markArrival=false):Promise<BookingRecord|null>{
+    const token=await this.getToken();
+    const res=await fetch(this.docsBaseUrl+':runQuery',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({structuredQuery:{from:[{collectionId:'bookings'}],where:{fieldFilter:{field:{fieldPath:'bookingCode'},op:'EQUAL',value:{stringValue:code}}},limit:1}})});
+    if(!res.ok){const err=new Error('Pencarian kode booking gagal ('+res.status+').');Object.assign(err,{statusCode:res.status});throw err;}
+    const rows=await res.json() as {document?:FsDocument}[];
+    const d=rows.find(row=>row.document)?.document;
+    if(!d?.name||!d.updateTime)return null;
+    const b=fromFsFields(d.fields) as unknown as BookingRecord;
+    if(b.archived||b.bookingCode?.toUpperCase()!==code)return null;
+    if(markArrival&&canMarkArrival(b)&&!b.arrivalRequestedAt){
+      const arrivalRequestedAt=new Date().toISOString();
+      // Preserve versioned financial mutations: arrival and fence commit together.
+      await this.commitWrites([
+        {update:{name:d.name,fields:toFsFields({arrivalRequestedAt})},updateMask:{fieldPaths:['arrivalRequestedAt']},currentDocument:{updateTime:d.updateTime}},
+        {update:{name:this.docResourceName('bus_state_fence','global'),fields:toFsFields({revision:randomHex(16)})}}
+      ],token);
+      b.arrivalRequestedAt=arrivalRequestedAt;
+      this.lastKnownDocs.delete('bookings/'+b.id);
+    }
+    return b;
+  }
+  async readBusById(id:string):Promise<BusUnit|null>{
+    return await this.getDoc('buses',id,await this.getToken()) as unknown as BusUnit|null;
+  }
+  async readBookingPage(busId?:string,cursor?:string):Promise<{bookings:BookingRecord[];nextCursor:string|null}>{
+    const token=await this.getToken();
+    const structuredQuery:Record<string,unknown>={from:[{collectionId:'bookings'}],orderBy:[{field:{fieldPath:'__name__'},direction:'ASCENDING'}],limit:20};
+    if(busId)structuredQuery.where={fieldFilter:{field:{fieldPath:'busId'},op:'EQUAL',value:{stringValue:busId}}};
+    if(cursor)structuredQuery.startAt={values:[{referenceValue:this.docResourceName('bookings',cursor)}],before:false};
+    const res=await fetch(this.docsBaseUrl+':runQuery',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({structuredQuery})});
+    if(!res.ok){const err=new Error('Daftar booking gagal ('+res.status+').');Object.assign(err,{statusCode:res.status});throw err;}
+    const rows=await res.json() as {document?:FsDocument}[];
+    const docs=rows.flatMap(row=>row.document?[row.document]:[]);
+    return {bookings:docs.map(d=>fromFsFields(d.fields) as unknown as BookingRecord),nextCursor:docs.length===20?(docs[19].name?.split('/').pop()||null):null};
+  }
+  async readState(scope:'full'|'identity'|'public'='full'):Promise<StoreData>{
+    const token=await this.getToken();
+    const full=scope==='full';
+    const fence=full?await this.readVersioned('bus_state_fence','global',token):null;
     const [
       routesRaw,
       busesRaw,
@@ -971,17 +1025,17 @@ export class FirestoreRestStore implements StoreAdapter {
     ] = await Promise.all([
       this.listCollection('routes', token),
       this.listCollection('buses', token),
-      this.listCollection('bosses', token),
-      this.listCollection('drivers', token),
-      this.listCollection('bookings', token),
-      this.listCollection('boss_topups', token),
-      this.listCollection('wallet_transactions', token),
-      this.listCollection('payment_qr', token),
-      this.listCollection('seat_blocks', token),
-      this.listCollection('audit_logs', token),
-      this.listCollection('backups', token),
+      scope==='public'?Promise.resolve([]):this.listCollection('bosses', token),
+      full?this.listCollection('drivers', token):Promise.resolve([]),
+      full?this.listCollection('bookings', token):Promise.resolve([]),
+      full?this.listCollection('boss_topups', token):Promise.resolve([]),
+      full?this.listCollection('wallet_transactions', token):Promise.resolve([]),
+      full?this.listCollection('payment_qr', token):Promise.resolve([]),
+      full?this.listCollection('seat_blocks', token):Promise.resolve([]),
+      full?this.listCollection('audit_logs', token):Promise.resolve([]),
+      full?this.listCollection('backups', token):Promise.resolve([]),
       this.getDoc('system_settings', 'global', token),
-      this.getDoc('public_sync', 'state', token),
+      full?this.getDoc('public_sync', 'state', token):Promise.resolve(null),
     ]);
 
     if (syncDoc && typeof syncDoc.version === 'number') {
@@ -992,6 +1046,7 @@ export class FirestoreRestStore implements StoreAdapter {
       !settingsDoc && routesRaw.length === 0 && busesRaw.length === 0 && bossesRaw.length === 0;
 
     if (isFreshDatabase) {
+      if(!full)return this.readState('full');
       const bootstrap = createCleanBootstrapStore();
       this.stateFences.set(bootstrap,fence);
       await this.saveState(bootstrap, {
@@ -1056,6 +1111,7 @@ export class FirestoreRestStore implements StoreAdapter {
       generalSettings: { ...DEFAULT_GENERAL_SETTINGS, ...generalSettings },
     });
 
+    if(!full)return hydrated;
     const afterFence=await this.readVersioned('bus_state_fence','global',token);
     if(afterFence?.updateTime!==fence?.updateTime)throw new RegionQuotaError('Data berubah saat dibaca; coba lagi.');
     this.stateFences.set(hydrated,fence);

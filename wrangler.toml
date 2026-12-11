@@ -10,7 +10,7 @@ not_found_handling = "single-page-application"
 run_worker_first = ["/api", "/api/*"]
 
 [triggers]
-crons = ["* * * * *"]
+crons = ["*/15 * * * *"]
 
 [vars]
 FIREBASE_PROJECT_ID = "m3carbus-8c857"

@@ -1157,7 +1157,7 @@ export async function handleApiRequest(
         return jsonResponse(empty);
       }
 
-      const data = await store.readState();
+      const data = await store.readState('identity');
       const boss = data.bosses.find(
         (b) => b.active && b.ownerEmail.toLowerCase() === caller.emailLower,
       );
@@ -1197,7 +1197,7 @@ export async function handleApiRequest(
 
     // 2. Public Passenger Endpoints
     if (method === 'GET' && path === '/api/config/public') {
-      const data = await store.readState();
+      const data = await store.readState('public');
       return jsonResponse(buildPublicConfig(data, env));
     }
 
@@ -1232,55 +1232,47 @@ export async function handleApiRequest(
       return jsonResponse(snapshot);
     }
 
-    if (method === 'GET' && path === '/api/bookings/lookup') {
-      const queryCode = (url.searchParams.get('code') || '').trim().toUpperCase();
-      const queryWa = normalizeWhatsapp(url.searchParams.get('whatsapp') || '');
-      if (!queryCode && !queryWa) {
-        return jsonResponse(
-          { error: 'Masukkan kode booking, nomor order, atau nomor WhatsApp.' },
-          400,
-        );
-      }
-      const data = await store.withLock(async()=>{const current=await store.readState();if(await sweepExpiredPendingHolds(store,current))await saveWithSync(store,current,{eventType:'booking_cancelled'});return current;});
-      const matches = data.bookings
-        .filter((b) => {
-          if (b.archived) return false;
-          if (
-            queryCode &&
-            ((b.bookingCode && b.bookingCode.toUpperCase() === queryCode) ||
-              b.id.toUpperCase() === queryCode ||
-              b.txId.toUpperCase() === queryCode)
-          ) {
-            return true;
-          }
-          if (queryWa && b.whatsapp === queryWa) return true;
-          return false;
-        })
-        .map((b) => sanitizePublicBooking(b));
-      return jsonResponse({ bookings: matches });
+    if(method==='GET'&&path==='/api/bookings/lookup'){
+      const code=(url.searchParams.get('code')||'').trim().toUpperCase();
+      if(!/^M3C-[A-Z0-9-]{3,90}$/.test(code))return jsonResponse({error:'Masukkan kode booking M3C-...'},400);
+      const order=await store.readBookingByCode(code);
+      return jsonResponse({bookings:order?[sanitizePublicBooking(order)]:[]});
     }
-
-    // Explicit CEK KODE: a valid code signals arrival, not payment or admission.
-    // Repeated checks are idempotent. Public sync contains no passenger identity.
-    if (method === 'POST' && path === '/api/bookings/check-code') {
-      const body = await parseJsonBody(request);
-      const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
-      if (!/^M3C-[A-Z0-9-]{3,90}$/.test(code)) return jsonResponse({error:'Masukkan kode booking M3C-... yang valid.'},400);
-      const outcome = await store.withLock(async () => {
-        const data = await store.readState();
-        if (await sweepExpiredPendingHolds(store,data)) await saveWithSync(store,data,{eventType:'booking_cancelled'});
-        const order = data.bookings.find(b => !b.archived && b.bookingCode?.toUpperCase() === code);
-        if (!order) return null;
-        const active = (isBookingPaymentSettled(order) || (order.doorPayment && order.paymentStatus === 'pending' && isSeatOccupiedByBooking(order))) &&
-          order.status !== 'checked_in' && data.buses.some(b=>b.id===order.busId && b.active);
-        if (active && !order.arrivalRequestedAt) {
-          order.arrivalRequestedAt = new Date().toISOString();
-          await saveWithSync(store,data,{eventType:'booking_arrived',routeId:order.routeId,date:order.date,departureTime:order.departureTime});
-        }
-        return sanitizePublicBooking(order);
-      });
-      if (!outcome) return jsonResponse({error:'Kode booking tidak ditemukan.'},404);
-      return jsonResponse({booking:outcome});
+    if(method==='POST'&&path==='/api/bookings/check-code'){
+      const body=await parseJsonBody(request);
+      const code=typeof body.code==='string'?body.code.trim().toUpperCase():'';
+      if(!/^M3C-[A-Z0-9-]{3,90}$/.test(code))return jsonResponse({error:'Masukkan kode booking M3C-... yang valid.'},400);
+      const order=await store.withLock(()=>store.readBookingByCode(code,true));
+      if(!order)return jsonResponse({error:'Kode booking tidak ditemukan.'},404);
+      return jsonResponse({booking:sanitizePublicBooking(order)});
+    }
+    if(method==='GET'&&(path==='/api/conductor/booking-detail'||path==='/api/admin/booking-detail'||path==='/api/bos/booking-detail')){
+      const caller=await resolveCaller(request,env,options);
+      if(!caller?.emailVerified)return jsonResponse({error:'Login Google wajib.'},401);
+      if(path.includes('/admin/')&&!caller.isAdmin)return jsonResponse({error:'Akses ditolak.'},403);
+      const code=(url.searchParams.get('code')||'').trim().toUpperCase();
+      if(!/^M3C-[A-Z0-9-]{3,90}$/.test(code))return jsonResponse({error:'Kode booking tidak valid.'},400);
+      const order=await store.readBookingByCode(code);
+      if(!order)return jsonResponse({error:'Kode booking tidak ditemukan.'},404);
+      if(!caller.isAdmin){
+        const bus=order.busId?await store.readBusById(order.busId):null;
+        const assigned=path.includes('/conductor/')?bus?.conductorEmail:bus?.ownerBossEmail;
+        if(!bus?.active||assigned?.trim().toLowerCase()!==caller.emailLower)return jsonResponse({error:'Booking bukan armada Anda.'},403);
+      }
+      return jsonResponse({booking:sanitizePublicBooking(order)});
+    }
+    if(method==='GET'&&(path==='/api/conductor/booking-page'||path==='/api/admin/booking-page')){
+      const caller=await resolveCaller(request,env,options);
+      if(!caller?.emailVerified)return jsonResponse({error:'Login Google wajib.'},401);
+      const busId=(url.searchParams.get('busId')||'').trim(),cursor=(url.searchParams.get('cursor')||'').trim();
+      if((busId&&!/^[a-zA-Z0-9_-]{1,120}$/.test(busId))||(cursor&&!/^[a-zA-Z0-9_-]{1,120}$/.test(cursor)))return jsonResponse({error:'Parameter halaman tidak valid.'},400);
+      if(path.includes('/admin/')&&!caller.isAdmin)return jsonResponse({error:'Akses ditolak.'},403);
+      if(!caller.isAdmin){
+        const bus=busId?await store.readBusById(busId):null;
+        if(!bus?.active||bus.conductorEmail?.trim().toLowerCase()!==caller.emailLower)return jsonResponse({error:'Armada bukan penugasan Anda.'},403);
+      }
+      const page=await store.readBookingPage(busId||undefined,cursor||undefined);
+      return jsonResponse({bookings:page.bookings.filter(b=>!b.archived).map(sanitizePublicBooking),nextCursor:page.nextCursor});
     }
 
     if (method === 'POST' && path === '/api/bookings') {

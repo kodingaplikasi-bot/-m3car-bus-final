@@ -100,7 +100,28 @@ export default function ConductorDashboard({
   const [searchTerm, setSearchTerm] = useState('');
   const [walkInName, setWalkInName] = useState('');
   const [walkInWa, setWalkInWa] = useState('');
-  const [busyAction, setBusyAction] = useState(false);
+  const [busyAction,setBusyAction]=useState(false);
+  const [manualCode,setManualCode]=useState('');
+  const [manualBooking,setManualBooking]=useState<BookingRecord|null>(null);
+  const [pageBookings,setPageBookings]=useState<BookingRecord[]|null>(null);
+  const [nextCursor,setNextCursor]=useState<string|null>(null);
+  const [pageBus,setPageBus]=useState('');
+  const checkCode=async()=>{
+    if(busyAction)return;
+    const code=manualCode.trim().toUpperCase();if(!/^M3C-[A-Z0-9-]{3,90}$/.test(code)){setNotice({type:'err',text:'Masukkan kode M3C-...'});return;}
+    setBusyAction(true);setNotice(null);setManualBooking(null);
+    try{const r=await fetch('/api/conductor/booking-detail?code='+encodeURIComponent(code),{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+      const j=await r.json();if(!r.ok||!j.booking)throw Error(j.error||'Booking tidak ditemukan.');setManualBooking(j.booking);
+    }catch(e){setNotice({type:'err',text:e instanceof Error?e.message:'Gagal cek kode.'});}finally{setBusyAction(false);}
+  };
+  const loadPage=async(cursor?:string)=>{
+    const busId=manifest?.busId||activeRoute.busId;if(!busId||busyAction)return;
+    setBusyAction(true);setNotice(null);
+    try{const q=new URLSearchParams({busId});if(cursor)q.set('cursor',cursor);
+      const r=await fetch('/api/conductor/booking-page?'+q,{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+      const j=await r.json();if(!r.ok)throw Error(j.error||'Daftar gagal dimuat.');setPageBus(busId);setPageBookings(j.bookings||[]);setNextCursor(j.nextCursor||null);
+    }catch(e){setNotice({type:'err',text:e instanceof Error?e.message:'Gagal memuat daftar.'});}finally{setBusyAction(false);}
+  };
   const [notice, setNotice] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [cameraPreset, setCameraPreset] = useState<CameraPresetId>('overview');
@@ -149,7 +170,8 @@ export default function ConductorDashboard({
       const data=await res.json() as {booking?:BookingRecord;error?:string};
       if(!res.ok||!data.booking)throw Error(data.error||'Gagal memperbarui booking.');
       setNotice({type:'ok',text:(action==='pay'?'Pembayaran LUNAS. Lanjut CHECK-IN.':action==='reject'?'Booking ditolak, kursi dilepas.':'CHECK-IN berhasil.')+' '+b.passengerName});
-      await onRefresh();
+      setManualBooking(data.booking);
+      setPageBookings(prev=>prev?.map(x=>x.id===data.booking!.id?data.booking!:x)??null);
     }catch(e){setNotice({type:'err',text:e instanceof Error?e.message:'Gagal menghubungi server.'});}finally{setBusyAction(false);}
   };
   const renderActions=(b:BookingRecord)=>{
@@ -324,15 +346,20 @@ export default function ConductorDashboard({
           </select>
         </div>
 
-        <div className="lg:col-span-4 text-sm text-slate-300">Penumpang menekan CEK KODE di HP. Booking otomatis masuk antrean di bawah, tanpa input ulang.</div>
+        <div className="lg:col-span-4 text-sm text-slate-300">Mode hemat: cek kode atau muat daftar saat diperlukan. Tidak ada refresh otomatis.</div>
       </div>
       <section className="rounded-2xl border border-emerald-500/40 bg-[#111827] p-4 space-y-3">
-        <header className="flex justify-between items-center"><h2 className="text-lg font-bold text-white">ANTREAN CEK KODE ({manifest?.arrivalQueue?.length||0})</h2><span className="text-emerald-400 text-xs font-bold">LIVE</span></header>
-        {!(manifest?.arrivalQueue?.length)&&<p className="text-sm text-slate-400">Menunggu penumpang menekan CEK.</p>}
-        {manifest?.arrivalQueue?.map(b=><article key={b.id} className="rounded-xl border border-white/15 bg-slate-900 p-3 space-y-2">
-          <div className="flex flex-wrap justify-between gap-2"><strong className="text-white text-base">{b.passengerName}</strong><strong className={b.paymentStatus==='pending'?'text-red-400':'text-emerald-400'}>{b.paymentStatus==='pending'?'BELUM BAYAR':'SUDAH LUNAS'}</strong></div>
-          <p className="font-mono text-orange-300 break-all">{b.bookingCode}</p><p className="text-sm text-slate-200">{b.boardingStop||b.origin} → {b.alightingStop||b.destination} · {b.busName}</p><p className="text-sm text-slate-300">{formatIndonesianDate(b.date)} · {b.departureTime} WIB · Kursi {b.seatNumbers.join(', ')}</p><p className="font-bold text-white">{formatRupiah(b.totalPrice)}</p>{renderActions(b)}
+        <h2 className="text-lg font-bold text-white">CEK KODE BOOKING</h2>
+        <form onSubmit={e=>{e.preventDefault();void checkCode();}} className="flex flex-wrap gap-2"><input value={manualCode} onChange={e=>setManualCode(e.target.value.toUpperCase())} placeholder="M3C-..." className="min-w-0 flex-1 rounded-xl bg-slate-900 border border-white/15 p-3 text-white font-mono"/><button disabled={busyAction} className="rounded-xl bg-orange-500 px-4 py-3 font-bold text-slate-950">CEK / REFRESH</button></form>
+        {manualBooking&&<article className="rounded-xl border border-white/15 bg-slate-900 p-3 space-y-2">
+          <div className="flex flex-wrap justify-between gap-2"><strong>{manualBooking.passengerName}</strong><strong className={manualBooking.paymentStatus==='paid'||manualBooking.paymentStatus==='recovered'?'text-emerald-400':'text-red-400'}>{manualBooking.status==='checked_in'?'SUDAH CHECK-IN':manualBooking.paymentStatus==='pending'?'BELUM BAYAR':manualBooking.paymentStatus==='paid'||manualBooking.paymentStatus==='recovered'?'SUDAH LUNAS':'DITOLAK / HANGUS'}</strong></div>
+          <p className="font-mono text-orange-300 break-all">{manualBooking.bookingCode}</p><p>{manualBooking.route} · Kursi {manualBooking.seatNumbers.join(', ')}</p><p>{formatIndonesianDate(manualBooking.date)} · {manualBooking.departureTime} WIB</p><p className="font-bold">{formatRupiah(manualBooking.totalPrice)}</p>{renderActions(manualBooking)}
+        </article>}
+        <button type="button" disabled={busyAction} onClick={()=>void loadPage()} className="rounded-xl bg-slate-800 px-4 py-3 text-xs font-bold text-white">MUAT DAFTAR BOOKING (20)</button>
+        {pageBus===(manifest?.busId||activeRoute.busId)&&pageBookings?.map(b=><article key={b.id} className="rounded-xl border border-white/15 p-3 space-y-2">
+          <p className="font-bold">{b.passengerName} · {b.bookingCode}</p><p>{b.route} · {b.date} · {b.departureTime} WIB · Kursi {b.seatNumbers.join(', ')}</p><p>{formatRupiah(b.totalPrice)} · <strong className={b.paymentStatus==='paid'||b.paymentStatus==='recovered'?'text-emerald-400':'text-red-400'}>{b.status==='checked_in'?'SUDAH CHECK-IN':b.paymentStatus==='pending'?'BELUM BAYAR':b.paymentStatus==='paid'||b.paymentStatus==='recovered'?'SUDAH LUNAS':'DITOLAK / HANGUS'}</strong></p>{b.arrivalRequestedAt&&<p className="text-xs text-sky-300">Penumpang sudah CEK KODE</p>}{renderActions(b)}
         </article>)}
+        {pageBus===(manifest?.busId||activeRoute.busId)&&nextCursor&&<button type="button" disabled={busyAction} onClick={()=>void loadPage(nextCursor)} className="rounded-xl bg-slate-800 p-3 text-white text-xs font-bold">HALAMAN BERIKUTNYA</button>}
       </section>
 
       {/* 4 KPI Summary Cards */}

@@ -17,7 +17,6 @@ import {
   getDocs,
   getFirestore,
   limit,
-  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
@@ -160,45 +159,8 @@ export function subscribeAuth(cb: (user: User | null) => void): () => void {
  * Subscribe to non-PII public_sync/state document in Firestore so all portals
  * (BUS, BOS, ADMIN) refresh immediately without persistent SSE.
  */
-export function subscribePublicSync(onUpdate: (eventType?: string) => void): () => void {
-  if (!db) {
-    return () => undefined;
-  }
-
-  let firstSnapshot = true;
-  let lastVersion: number | null = null;
-
-  return onSnapshot(
-    doc(db, 'public_sync', 'state'),
-    (snap) => {
-      // A missing initial document is a baseline, not a reason to ignore its creation.
-      if (!snap.exists()) {
-        firstSnapshot = false;
-        lastVersion = null;
-        return;
-      }
-
-      const data = snap.data() as { version?: number; eventType?: string; lastEvent?: string } | undefined;
-      const version = typeof data?.version === 'number' ? data.version : null;
-
-      if (firstSnapshot) {
-        firstSnapshot = false;
-        lastVersion = version;
-        // Refresh once when attaching: a write may have happened since the initial API load.
-        if (version !== null) onUpdate('config_updated');
-        return;
-      }
-
-      if (version !== null && version !== lastVersion) {
-        lastVersion = version;
-        onUpdate(typeof data?.lastEvent === 'string' ? data.lastEvent : data?.eventType);
-      }
-    },
-    () => {
-      // Ignore transient offline/permission snapshot errors; fallback polling handles sync
-    },
-  );
-}
+// Manual mode: no persistent database listener.
+export function subscribePublicSync(_onUpdate:(eventType?:string)=>void):()=>void{return ()=>undefined;}
 
 export async function signInWithGoogle(): Promise<User> {
   if (!auth || !db) {
@@ -528,7 +490,7 @@ export async function fetchBookingsFromFirestoreForRecovery(): Promise<
   if (!user || !user.emailVerified) return [];
 
   try {
-    const snap = await getDocs(query(collection(db, 'bookings'), limit(100)));
+    const snap = await getDocs(query(collection(db, 'bookings'), limit(20)));
     return snap.docs.map((d) => d.data() as Partial<BookingRecord>);
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'bookings');

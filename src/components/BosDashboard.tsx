@@ -26,7 +26,6 @@ import {
   formatRupiah,
   getLocalTodayDate,
 } from '../constants/busConfig.ts';
-import { subscribePublicSync } from '../firebase.ts';
 import type {
   BookingRecord,
   BosOverviewResponse,
@@ -97,14 +96,7 @@ export default function BosDashboard({
       const j=await res.json();setTopupBank(j.bank??null);setBankLoadFailed(false);
     }catch{setTopupBank(null);setBankLoadFailed(true);}
   },[token]);
-  useEffect(()=>{
-    void loadBank();
-    const unsub=subscribePublicSync(event=>{if(event==='config_updated'&&!document.hidden)void loadBank();});
-    const timer=window.setInterval(()=>{if(!document.hidden)void loadBank();},60000);
-    const focus=()=>void loadBank();
-    window.addEventListener('focus',focus);
-    return()=>{unsub();window.clearInterval(timer);window.removeEventListener('focus',focus);};
-  },[loadBank]);
+  useEffect(()=>{void loadBank();},[loadBank]);
   const [proofRef, setProofRef] = useState('');
   const [proofDataUrl, setProofDataUrl] = useState('');
   const [proofFileName, setProofFileName] = useState('');
@@ -162,15 +154,6 @@ export default function BosDashboard({
 
   useEffect(() => {
     void fetchOverview();
-  }, [fetchOverview]);
-
-  // Real-time Firestore public_sync subscription
-  useEffect(() => {
-    const unsubscribe = subscribePublicSync(() => {
-      if (!document.hidden) void fetchOverview(true);
-    });
-    const interval = window.setInterval(() => { if (!document.hidden) void fetchOverview(true); }, 60000);
-    return () => { unsubscribe(); window.clearInterval(interval); };
   }, [fetchOverview]);
 
   // Render active QRIS M3CAR payload for pending top-ups
@@ -595,7 +578,7 @@ export default function BosDashboard({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void fetchOverview()}
+            onClick={() => {void fetchOverview();void loadBank();}}
             disabled={loading || busy}
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-white hover:bg-slate-700"
           >
