@@ -319,3 +319,17 @@ console.log('PASS: two seats per WhatsApp, two tokens per paid two-seat booking,
  assert.equal((await centralCall('/api/admin/payment-qr','POST',CENTRAL_ADMIN_EMAIL,{label:'QRIS Test',qrPayload,verified:true,activateImmediately:true})).status,201);
  assert.equal((await (await centralCall('/api/bos/overview','GET',CENTRAL_ADMIN_EMAIL)).json()).activePaymentQr.qrPayload,qrPayload);
  console.log('PASS: verified proof required, official QRIS replacement and BOS synchronization');
+
+ // Bank destination is central-only, visible to authorized BOS, and not public.
+ const bankFixture={bankName:'Bank Uji',accountNumber:'000000123456',accountHolder:'Rekening Uji'};
+ assert.equal((await centralCall('/api/admin/topup-bank','PUT',outsider,bankFixture)).status,403);
+ assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{...bankFixture,accountNumber:'abc'})).status,400);
+ assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,bankFixture)).status,200);
+ assert.deepEqual((await (await centralCall('/api/bos/topup-bank','GET',CENTRAL_ADMIN_EMAIL)).json()).bank,bankFixture);
+ assert.equal((await centralCall('/api/bos/topup-bank','GET')).status,401);
+ assert.equal((await centralCall('/api/bos/topup-bank','GET',outsider)).status,403);
+ assert.equal((await centralCall('/api/bos/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{...bankFixture,accountNumber:'111111111'})).status,405);
+ assert.ok(!JSON.stringify(await (await centralCall('/api/config/public','GET')).json()).includes(bankFixture.accountNumber));
+ assert.equal((await centralCall('/api/admin/topup-bank','PUT',CENTRAL_ADMIN_EMAIL,{clear:true})).status,200);
+ assert.equal((await (await centralCall('/api/bos/topup-bank','GET',CENTRAL_ADMIN_EMAIL)).json()).bank,null);
+ console.log('PASS: official bank configuration authorization, BOS read, clear and passenger isolation');

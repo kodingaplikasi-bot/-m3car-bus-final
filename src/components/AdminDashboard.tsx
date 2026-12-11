@@ -310,6 +310,7 @@ export default function AdminDashboard({
             )}
             {activeTab === 'qr' && (
               <QrManagementSection
+                token={token}
                 overview={overview}
                 busy={busy}
                 onMutate={runMutation}
@@ -2551,11 +2552,13 @@ function SettingsSection({
  * 6. MANAJEMEN QR PEMBAYARAN SECTION
  * ========================================================================== */
 function QrManagementSection({
+  token,
   overview,
   busy,
   onMutate,
   onToast,
 }: {
+  token: string;
   overview: AdminOverviewResponse;
   busy: boolean;
   onMutate: (url: string, method: 'POST' | 'PUT' | 'DELETE', body: unknown, msg: string) => Promise<unknown>;
@@ -2567,6 +2570,32 @@ function QrManagementSection({
   const [previewUrl, setPreviewUrl] = useState('');
   const [verifiedPayload, setVerifiedPayload] = useState<string | null>(null);
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [bank,setBank]=useState({bankName:'',accountNumber:'',accountHolder:''});
+  const [bankReady,setBankReady]=useState(false);
+  const [bankBusy,setBankBusy]=useState(false);
+  const [bankError,setBankError]=useState('');
+  useEffect(()=>{
+    let alive=true;
+    void (async()=>{try{
+      const res=await fetch('/api/admin/topup-bank',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+      if(!res.ok)throw Error('Rekening Admin Pusat gagal dimuat.');
+      const result=await res.json();
+      if(alive){setBank(result.bank??{bankName:'',accountNumber:'',accountHolder:''});setBankReady(true);setBankError('');}
+    }catch(e){if(alive)setBankError(e instanceof Error?e.message:'Gagal memuat rekening.');}})();
+    return()=>{alive=false;};
+  },[token]);
+  const saveBank=async(clear=false)=>{
+    if(!bankReady||bankBusy)return;
+    if(!window.confirm(clear?'Nonaktifkan rekening transfer BOS?':'Pastikan rekening ini benar-benar rekening penerima resmi Admin Pusat. Simpan?'))return;
+    setBankBusy(true);setBankError('');
+    try{
+      const res=await fetch('/api/admin/topup-bank',{method:'PUT',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(clear?{clear:true}:bank)});
+      const result=await res.json();
+      if(!res.ok)throw Error(result.error||'Gagal menyimpan rekening.');
+      setBank(result.bank??{bankName:'',accountNumber:'',accountHolder:''});
+      onToast({type:'ok',text:clear?'Rekening transfer dinonaktifkan.':'Rekening resmi tersimpan dan otomatis tampil di BOS.'});
+    }catch(e){setBankError(e instanceof Error?e.message:'Gagal menyimpan rekening.');}finally{setBankBusy(false);}
+  };
 
   const activeQr = overview.activePaymentQr;
   const [activeQrUrl, setActiveQrUrl] = useState('');
@@ -2682,6 +2711,18 @@ function QrManagementSection({
 
   return (
     <div className="space-y-5">
+      <section className="rounded-2xl border border-white/10 bg-[#111827] p-4 space-y-3">
+        <h2 className="font-bold text-white">REKENING ISI SALDO BOS</h2>
+        <p className="text-xs text-slate-300">Isi rekening resmi Admin Pusat. BOS Armada akan melihat rekening ini di menu Isi Saldo. Perubahan tidak menambah atau mengurangi saldo.</p>
+        <form onSubmit={e=>{e.preventDefault();void saveBank();}} className="grid gap-3 sm:grid-cols-3">
+          <label className="text-xs text-slate-300">Nama Bank<input required disabled={!bankReady||bankBusy} maxLength={80} value={bank.bankName} onChange={e=>setBank(b=>({...b,bankName:e.target.value}))} placeholder="Nama bank" className="mt-1 w-full rounded-xl bg-slate-900 border border-white/15 p-3 text-white"/></label>
+          <label className="text-xs text-slate-300">Nomor Rekening<input required disabled={!bankReady||bankBusy} inputMode="numeric" pattern="[0-9]{5,30}" maxLength={30} value={bank.accountNumber} onChange={e=>setBank(b=>({...b,accountNumber:e.target.value.replace(/[^0-9]/g,'')}))} placeholder="Nomor rekening" className="mt-1 w-full rounded-xl bg-slate-900 border border-white/15 p-3 font-mono text-white"/></label>
+          <label className="text-xs text-slate-300">Atas Nama<input required disabled={!bankReady||bankBusy} maxLength={100} value={bank.accountHolder} onChange={e=>setBank(b=>({...b,accountHolder:e.target.value}))} placeholder="Nama pemilik rekening" className="mt-1 w-full rounded-xl bg-slate-900 border border-white/15 p-3 text-white"/></label>
+          <button type="submit" disabled={!bankReady||bankBusy} className="rounded-xl bg-orange-500 p-3 text-xs font-bold text-slate-950 disabled:opacity-50">SIMPAN REKENING</button>
+          <button type="button" disabled={!bankReady||bankBusy||!bank.accountNumber} onClick={()=>void saveBank(true)} className="rounded-xl border border-red-500/40 p-3 text-xs text-red-300 disabled:opacity-50">NONAKTIFKAN REKENING</button>
+        </form>
+        {bankError&&<p role="alert" className="text-red-400 text-xs">{bankError}</p>}
+      </section>
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Left: Create / Scan / Upload / Verify New Payment QR */}
         <div className="xl:col-span-6 rounded-2xl border border-white/10 bg-[#111827] p-5 space-y-4">

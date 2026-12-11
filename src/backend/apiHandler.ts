@@ -3722,6 +3722,38 @@ export async function handleApiRequest(
       return jsonResponse(outcome.data);
     }
 
+    // Central BOS top-up bank profile: reuse the existing server-only payment
+    // profile storage, keyed exclusively to the central administrator.
+    // Never expose the account through the passenger/public configuration.
+    if (path === '/api/admin/topup-bank' || path === '/api/bos/topup-bank') {
+      const adminPath = path === '/api/admin/topup-bank';
+      if (adminPath) {
+        const auth = await requireAdmin(request,env,options);
+        if (!auth.ok) return auth.response;
+      } else {
+        const auth = await requireBoss(request,store,env,options);
+        if (!auth.ok) return auth.response;
+      }
+      const owner = CENTRAL_ADMIN_EMAIL.toLowerCase();
+      if (method === 'GET') {
+        const profile = await store.getSecondaryPayment(owner);
+        const bank = profile?.bankName && profile.accountNumber && profile.accountHolder
+          ? {bankName:profile.bankName,accountNumber:profile.accountNumber,accountHolder:profile.accountHolder} : null;
+        return jsonResponse({bank});
+      }
+      if (!adminPath || method !== 'PUT') return jsonResponse({error:'Hanya Admin Pusat dapat mengubah rekening top-up.'},405);
+      const body = await parseJsonBody(request);
+      const field = (key:string) => typeof body[key] === 'string' ? (body[key] as string).trim() : '';
+      const bankName=field('bankName'), accountNumber=field('accountNumber'), accountHolder=field('accountHolder');
+      const clearing=body.clear===true;
+      if (!clearing && (!bankName || bankName.length>80 || !/^[0-9]{5,30}$/.test(accountNumber) || !accountHolder || accountHolder.length>100))
+        return jsonResponse({error:'Isi nama bank, nomor rekening 5-30 digit, dan nama pemilik rekening.'},400);
+      const bank = clearing ? null : {bankName,accountNumber,accountHolder};
+      await store.setSecondaryPayment(owner,{...(bank??{bankName:'',accountNumber:'',accountHolder:''}),qrPayload:''});
+      // The existing BOS polling also observes changes if sync delivery is delayed.
+      return jsonResponse({bank});
+    }
+
     // Admin Payment QR
     if (method === 'GET' && path === '/api/admin/payment-qr') {
       const auth = await requireAdmin(request, env, options);

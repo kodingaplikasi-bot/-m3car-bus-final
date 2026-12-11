@@ -87,6 +87,24 @@ export default function BosDashboard({
   const [topupNote, setTopupNote] = useState('');
   const [activeTopupId, setActiveTopupId] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [renderedQrPayload,setRenderedQrPayload]=useState('');
+  const [topupBank,setTopupBank]=useState<{bankName:string;accountNumber:string;accountHolder:string}|null>(null);
+  const [bankLoadFailed,setBankLoadFailed]=useState(false);
+  const loadBank=useCallback(async()=>{
+    try{
+      const res=await fetch('/api/bos/topup-bank',{headers:{Authorization:'Bearer '+token},cache:'no-store'});
+      if(!res.ok)throw Error('Rekening tidak tersedia');
+      const j=await res.json();setTopupBank(j.bank??null);setBankLoadFailed(false);
+    }catch{setTopupBank(null);setBankLoadFailed(true);}
+  },[token]);
+  useEffect(()=>{
+    void loadBank();
+    const unsub=subscribePublicSync(()=>void loadBank());
+    const timer=window.setInterval(()=>{if(!document.hidden)void loadBank();},10000);
+    const focus=()=>void loadBank();
+    window.addEventListener('focus',focus);
+    return()=>{unsub();window.clearInterval(timer);window.removeEventListener('focus',focus);};
+  },[loadBank]);
   const [proofRef, setProofRef] = useState('');
   const [proofDataUrl, setProofDataUrl] = useState('');
   const [proofFileName, setProofFileName] = useState('');
@@ -158,6 +176,8 @@ export default function BosDashboard({
   // Render active QRIS M3CAR payload for pending top-ups
   useEffect(() => {
     const payload = data?.activePaymentQr?.qrPayload;
+    setRenderedQrPayload('');
+    setQrDataUrl('');
     if (!payload) {
       setQrDataUrl('');
       return;
@@ -170,7 +190,7 @@ export default function BosDashboard({
       color: { dark: '#0B1120', light: '#FFFFFF' },
     })
       .then((url) => {
-        if (alive) setQrDataUrl(url);
+        if (alive) {setQrDataUrl(url);setRenderedQrPayload(payload);}
       })
       .catch(() => {
         if (alive) setQrDataUrl('');
@@ -182,6 +202,12 @@ export default function BosDashboard({
 
   const handleCreateTopup = async (e: FormEvent) => {
     e.preventDefault();
+    if (topupMethod==='QRIS M3CAR' && !data?.activePaymentQr) {
+      setToast({type:'err',text:'QRIS resmi belum aktif. Pilih transfer bank jika rekening tersedia.'});return;
+    }
+    if (topupMethod==='Transfer Bank' && !topupBank) {
+      setToast({type:'err',text:'Rekening resmi belum tersedia. Hubungi Admin Pusat.'});return;
+    }
     setBusy(true);
     setToast(null);
     try {
@@ -213,7 +239,7 @@ export default function BosDashboard({
       }
       setToast({
         type: 'ok',
-        text: `Permintaan isi saldo ${json.createdTopup?.id || ''} dibuat (status PENDING). Bayar melalui QRIS resmi lalu unggah bukti. Saldo bertambah hanya setelah disetujui Admin Pusat.`,
+        text: `Permintaan isi saldo ${json.createdTopup?.id || ''} dibuat (status PENDING). Bayar melalui QRIS atau rekening resmi lalu unggah bukti. Saldo bertambah hanya setelah disetujui Admin Pusat.`,
       });
     } catch {
       setToast({ type: 'err', text: 'Gagal menghubungi server.' });
@@ -362,7 +388,7 @@ export default function BosDashboard({
         },
         body: JSON.stringify({
           payerReference: proofRef.trim(),
-          channel: topupMethod,
+          channel: data?.topups.find(t=>t.id===topupId)?.method || topupMethod,
           proofImageDataUrl: proofDataUrl,
         }),
       });
@@ -662,6 +688,25 @@ export default function BosDashboard({
                     </span>
                   </div>
 
+                  <section className="rounded-xl border border-emerald-500/30 bg-slate-950 p-4 space-y-4">
+                    <h3 className="font-bold text-white">TUJUAN PEMBAYARAN RESMI ADMIN PUSAT</h3>
+                    {data.activePaymentQr && qrDataUrl && renderedQrPayload===data.activePaymentQr.qrPayload ? <div className="flex flex-col items-center gap-2">
+                      <div className="rounded-xl bg-white p-2"><img src={qrDataUrl} alt="QRIS resmi isi saldo BOS" className="h-52 w-52 max-w-full object-contain"/></div>
+                      <p className="font-bold text-emerald-300">{data.activePaymentQr.label}</p>
+                      <a href={qrDataUrl} download="QRIS-Topup-M3CAR-BUS.png" className="rounded-lg bg-slate-800 px-4 py-2 text-xs text-white">Simpan QRIS</a>
+                    </div>:<p className="text-xs text-amber-300">{data.activePaymentQr?'Memuat QRIS resmi...':'QRIS resmi belum diaktifkan Admin Pusat.'}</p>}
+                    <div className="border-t border-white/10 pt-3">
+                      <p className="text-xs text-slate-400">TRANSFER BANK</p>
+                      {topupBank?<div className="space-y-1">
+                        <p className="font-bold text-white">{topupBank.bankName}</p>
+                        <p className="font-mono text-xl text-emerald-300 select-all break-all">{topupBank.accountNumber}</p>
+                        <p className="text-sm text-white">A.n. {topupBank.accountHolder}</p>
+                        <button type="button" onClick={async()=>{try{await navigator.clipboard.writeText(topupBank.accountNumber);setToast({type:'ok',text:'Nomor rekening disalin.'});}catch{setToast({type:'err',text:'Salin nomor rekening secara manual.'});}}} className="rounded-lg bg-slate-800 px-3 py-2 text-xs text-white">SALIN NOMOR REKENING</button>
+                      </div>:<p className="text-xs text-amber-300">{bankLoadFailed?'Rekening gagal dimuat. Jangan transfer; coba segarkan.':'Rekening resmi belum diisi Admin Pusat.'}</p>}
+                    </div>
+                    <p className="text-xs text-slate-300">Buat permintaan sesuai nominal, bayar ke tujuan resmi di atas, lalu unggah bukti. Saldo hanya bertambah setelah Admin Pusat menyetujui.</p>
+                  </section>
+
                   <div>
                     <label className="block text-[11px] text-slate-300 mb-1">Unit Bus Tujuan</label>
                     <select
@@ -698,8 +743,7 @@ export default function BosDashboard({
                         className="min-h-[40px] w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-xs text-white"
                       >
                         <option value="QRIS M3CAR">QRIS M3CAR</option>
-                        <option value="Midtrans Snap Online">Midtrans Snap Online</option>
-                        <option value="Transfer Bank VA">Transfer Bank VA</option>
+                        <option value="Transfer Bank">Transfer Bank</option>
                       </select>
                     </div>
                   </div>
@@ -750,26 +794,7 @@ export default function BosDashboard({
                       </button>
                     </div>
 
-                    {!data.activePaymentQr && <p className="text-amber-300">QRIS resmi Admin Pusat belum aktif. Jangan transfer sebelum Admin mengaktifkan QRIS resmi.</p>}
-                    {data.activePaymentQr && qrDataUrl && (
-                      <div className="flex items-center gap-3 rounded-lg bg-slate-900/90 p-2.5">
-                        <div className="rounded-lg bg-white p-1.5 shrink-0">
-                          <img
-                            src={qrDataUrl}
-                            alt={data.activePaymentQr.label}
-                            className="h-20 w-20 object-contain"
-                            referrerPolicy="no-referrer"
-                          />
-                        </div>
-                        <div className="text-[11px] text-slate-300 space-y-1">
-                          <p className="font-semibold text-white flex items-center gap-1">
-                            <QrCode className="h-3.5 w-3.5 text-orange-400" />
-                            <span>{data.activePaymentQr.label}</span>
-                          </p>
-                          <p>Scan QRIS resmi lalu unggah bukti transfer di bawah.</p>
-                        </div>
-                      </div>
-                    )}
+                    <p className="text-xs text-slate-300">Gunakan QRIS atau rekening resmi di bagian atas. Setelah bayar, kirim bukti transaksi di bawah.</p>
 
                     <form onSubmit={(e) => void handleSubmitTopupProof(e, activeTopup.id)} className="space-y-2">
                       <input
