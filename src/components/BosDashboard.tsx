@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
-import QRCode from 'qrcode';
 import {
   ArrowDownRight,
   ArrowUpRight,
@@ -18,7 +17,6 @@ import {
   Trash2,
   Upload,
   UserCheck,
-  Wallet,
 } from 'lucide-react';
 import {
   BOS_BRAND,
@@ -29,7 +27,6 @@ import {
 import type {
   BookingRecord,
   BosOverviewResponse,
-  BossTopupRecord,
   BusUnit,
   ScheduleSlot,
 } from '../types/bus.ts';
@@ -60,12 +57,6 @@ interface BosDashboardProps {
   email: string;
   onLogout: () => void;
   onOpenTicket: (booking: BookingRecord) => void;
-}
-
-function getTopupStatusBadge(status: BossTopupRecord['status']): string {
-  if (status === 'paid') return 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
-  if (status === 'pending') return 'bg-amber-500/20 text-amber-300 border border-amber-500/30';
-  return 'bg-red-500/20 text-red-300 border border-red-500/30';
 }
 
 export default function BosDashboard({

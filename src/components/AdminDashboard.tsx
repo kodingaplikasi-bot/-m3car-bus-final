@@ -29,7 +29,6 @@ import {
   Ticket,
   Trash2,
   Users,
-  Wallet,
   XCircle,
 } from 'lucide-react';
 import {
@@ -1896,7 +1895,7 @@ function BossesSection({
                   </div>
                 </div>
 
-                {/* Saldo & Transaksi */}
+                {/* Pendapatan & Transaksi */}
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
                   <div>
                     <p className="text-slate-400">Armada & Tiket</p>

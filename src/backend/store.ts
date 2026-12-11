@@ -59,24 +59,6 @@ export interface SyncBroadcastMeta {
   departureTime?: string;
 }
 
-export interface SeatLockAcquireParams {
-  routeId: string;
-  date: string;
-  departureTime: string;
-  seatNumbers: number[];
-  orderId: string;
-  holdExpiresAt: string;
-  nowMs?: number;
-}
-
-export interface SeatLockReleaseParams {
-  routeId: string;
-  date: string;
-  departureTime: string;
-  seatNumbers: number[];
-  orderId?: string;
-}
-
 import { planRegionPurge, scrubRegionBackup, bookingIdentifiers } from './regionPurge.ts';
 
 export interface SecondaryAdmin {
@@ -127,10 +109,10 @@ export interface StoreAdapter {
   setSecondaryAdmin(record: SecondaryAdmin): Promise<void>;
   assignConductor(busId: string, email: string, actor: string): Promise<boolean>;
   readonly mode: 'firestore' | 'memory';
-  readState(scope?: 'full'|'identity'|'public'): Promise<StoreData>;
+  readState(scope?: 'full'|'identity'|'public'|'archive'): Promise<StoreData>;
   readBookingByCode(code:string,markArrival?:boolean):Promise<BookingRecord|null>;
   readBookingActionState(code:string,action:'pay'|'checkin'|'reject'):Promise<StoreData>;
-  saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta,seatChange?:'paid'|'release'):Promise<void>;
+  saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta):Promise<void>;
   readBusById(id:string):Promise<BusUnit|null>;
   readBookingPage(busId?:string,cursor?:string):Promise<{bookings:BookingRecord[];nextCursor:string|null}>;
   saveState(
@@ -381,17 +363,11 @@ export function hydrateStore(parsed: Partial<StoreData>): StoreData {
 // IN-MEMORY STORE (AUTOMATED TESTS & LOCAL DEV PREVIEW WITHOUT SA KEYS)
 // ============================================================================
 
-interface MemorySeatLock {
-  orderId: string;
-  status: 'pending' | 'paid';
-  holdExpiresAt: string;
-}
-
 export class MemoryStore implements StoreAdapter {
   readonly mode = 'memory' as const;
   private data: StoreData;
   private lockChain: Promise<void> = Promise.resolve();
-  private seatLocks = new Map<string, MemorySeatLock>();
+
   private backupPayloads = new Map<string, string>();
   private secondaryAdmins = new Map<string, SecondaryAdmin>();
   private quotas = new Map<string, RegionQuota>();
@@ -414,7 +390,7 @@ export class MemoryStore implements StoreAdapter {
     const hashes=await Promise.all([...identifiers].map(id=>sha256Hex(id)));
     const refillKeys=[...this.tokenRefills].filter(k=>k.startsWith(email+':'));
     const refillHashes=await Promise.all(refillKeys.map(k=>sha256Hex(k)));
-    for(const [key,lock] of this.seatLocks)if(identifiers.has(lock.orderId.toUpperCase()))this.seatLocks.delete(key);
+
     this.data=next;this.backupPayloads=backups;
     this.quotas.delete(email);
     for(const key of refillKeys)this.tokenRefills.delete(key);
@@ -458,7 +434,7 @@ export class MemoryStore implements StoreAdapter {
     this.data = initialData ? hydrateStore(initialData) : createCleanBootstrapStore();
   }
 
-  async readState(_scope?:'full'|'identity'|'public'):Promise<StoreData>{
+  async readState(_scope?:'full'|'identity'|'public'|'archive'):Promise<StoreData>{
     const data=JSON.parse(JSON.stringify(this.data)) as StoreData;this.stateRevisions.set(data,this.revision);return data;
   }
   async readBookingByCode(code:string,markArrival=false):Promise<BookingRecord|null>{
@@ -634,6 +610,7 @@ export class FirestoreRestStore implements StoreAdapter {
   private stateFences = new WeakMap<StoreData,FsDocument|null>();
   private bookingActionScopes=new WeakMap<StoreData,FsDocument>();
   private bookingVersions=new WeakMap<StoreData,Map<string,FsDocument>>();
+  private archiveSnapshots=new WeakSet<StoreData>();
   private syncVersionCounter = 0;
 
   constructor(env: AppEnv) {
@@ -733,11 +710,11 @@ export class FirestoreRestStore implements StoreAdapter {
   }
   async purgeRegion(email:string,slot:number):Promise<PurgeResult>{
     const token=await this.getToken(),id=await sha256Hex(email);
-    const data=await this.readState(),fence=this.stateFences.get(data)??null;
+    const data=await this.readState('archive'),fence=this.stateFences.get(data)??null;
     const plan=planRegionPurge(data,email,slot);
-    const [backupRows,refillRows,locks,marker,quota]=await Promise.all([
+    const [backupRows,refillRows,marker,quota]=await Promise.all([
       this.listCollection('backup_payloads',token,true),this.listCollection('bus_token_refills',token,true),
-      this.listCollection('seat_locks',token,true),this.readVersioned('bus_purge_markers',id,token),this.readVersioned('bus_region_tokens',id,token),
+      this.readVersioned('bus_purge_markers',id,token),this.readVersioned('bus_region_tokens',id,token),
     ]);
     const identifiers=new Set(plan.identifiers);
     const writes:Array<Record<string,unknown>>=plan.deletes.map(d=>({delete:this.docResourceName(d.collection,d.id)}));
@@ -753,7 +730,7 @@ export class FirestoreRestStore implements StoreAdapter {
         if(meta)writes.push({update:{name:this.docResourceName('backups',meta.id),fields:toFsFields({recordCounts:{...meta.recordCounts,bookings:b.bookingCount}})},updateMask:{fieldPaths:['recordCounts']},currentDocument:{exists:true}});
       }
     }
-    for(const lock of locks)if(typeof lock.orderId==='string'&&identifiers.has(lock.orderId.toUpperCase())){const old=await this.readVersioned('seat_locks',String(lock.__docId),token);if(old&&fromFsFields(old.fields).orderId===lock.orderId)writes.push({delete:this.docResourceName('seat_locks',String(lock.__docId)),currentDocument:{updateTime:old.updateTime}});}
+
     const refills=refillRows.filter(r=>r.email===email);
     for(const r of refills)writes.push({delete:this.docResourceName('bus_token_refills',String(r.__docId))});
     if(quota)writes.push({delete:this.docResourceName('bus_region_tokens',id)});
@@ -917,19 +894,15 @@ export class FirestoreRestStore implements StoreAdapter {
     if(b.archived||b.bookingCode?.toUpperCase()!==code)return null;
     if(markArrival&&canMarkArrival(b)&&!b.arrivalRequestedAt){
       const arrivalRequestedAt=new Date().toISOString();
-      // Preserve versioned financial mutations: arrival and fence commit together.
       await this.commitWrites([
-        {update:{name:d.name,fields:toFsFields({arrivalRequestedAt})},updateMask:{fieldPaths:['arrivalRequestedAt']},currentDocument:{updateTime:d.updateTime}},
-        {update:{name:this.docResourceName('bus_state_fence','global'),fields:toFsFields({revision:randomHex(16)})}}
+        {update:{name:d.name,fields:toFsFields({arrivalRequestedAt})},updateMask:{fieldPaths:['arrivalRequestedAt']},currentDocument:{updateTime:d.updateTime}}
       ],token);
       b.arrivalRequestedAt=arrivalRequestedAt;
       this.lastKnownDocs.delete('bookings/'+b.id);
     }
     return b;
   }
-  // Financial action state: load only the target booking, current armada and
-  // original commission owner (for refunds). Legacy token bookings retain
-  // their established settlement path until they are completed.
+  // Booking action needs only the ticket and current armada identity.
   async readBookingActionState(code:string,_action:'pay'|'checkin'|'reject'):Promise<StoreData>{
     const token=await this.getToken();
     const document=await this.findBookingDocument(code,token);
@@ -965,9 +938,10 @@ export class FirestoreRestStore implements StoreAdapter {
     const docs=rows.flatMap(row=>row.document?[row.document]:[]);
     return {bookings:docs.map(d=>fromFsFields(d.fields) as unknown as BookingRecord),nextCursor:docs.length===20?(docs[19].name?.split('/').pop()||null):null};
   }
-  async readState(scope:'full'|'identity'|'public'='full'):Promise<StoreData>{
+  async readState(scope:'full'|'identity'|'public'|'archive'='full'):Promise<StoreData>{
     const token=await this.getToken();
-    const full=scope==='full';
+    const full=scope==='full'||scope==='archive';
+    const archival=scope==='archive';
     const versions=new Map<string,FsDocument>();
     const fence=full?await this.readVersioned('bus_state_fence','global',token):null;
     const [
@@ -990,9 +964,9 @@ export class FirestoreRestStore implements StoreAdapter {
       scope==='public'?Promise.resolve([]):this.listCollection('bosses', token),
       full?this.listCollection('drivers', token):Promise.resolve([]),
       full?this.listCollection('bookings', token,false,versions):Promise.resolve([]),
-      full?this.listCollection('boss_topups', token):Promise.resolve([]),
-      full?this.listCollection('wallet_transactions', token):Promise.resolve([]),
-      full?this.listCollection('payment_qr', token):Promise.resolve([]),
+      archival?this.listCollection('boss_topups', token):Promise.resolve([]),
+      archival?this.listCollection('wallet_transactions', token):Promise.resolve([]),
+      archival?this.listCollection('payment_qr', token):Promise.resolve([]),
       full?this.listCollection('seat_blocks', token):Promise.resolve([]),
       full?this.listCollection('audit_logs', token):Promise.resolve([]),
       full?this.listCollection('backups', token):Promise.resolve([]),
@@ -1079,6 +1053,7 @@ export class FirestoreRestStore implements StoreAdapter {
     this.stateFences.set(hydrated,fence);
     this.bookingBaselines.set(hydrated,new Map(hydrated.bookings.map(b=>[b.id,cleanPlain(b)])));
     this.bookingVersions.set(hydrated,versions);
+    if(archival)this.archiveSnapshots.add(hydrated);
     return hydrated;
   }
 
@@ -1148,14 +1123,12 @@ export class FirestoreRestStore implements StoreAdapter {
       if(prior&&!old)throw new RegionQuotaError('Versi booking tidak tersedia; muat ulang.');
       writes.push(this.versionedWrite('bookings',b.id,cleanPlain(b) as unknown as Record<string,unknown>,old??null));
     }
-    this.stageCollectionWrites('boss_topups', next.bossTopups as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
-    this.stageCollectionWrites(
-      'wallet_transactions',
-      next.walletTransactions.slice(0, 250) as unknown as Array<Record<string, unknown>>,
-      writes,
-      nextCacheEntries,
-    );
-    this.stageCollectionWrites('payment_qr', next.paymentQrHistory as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
+    // Only explicit archival snapshots access retired finance collections.
+    if(this.archiveSnapshots.has(next)){
+      this.stageCollectionWrites('boss_topups',next.bossTopups as unknown as Array<Record<string,unknown>>,writes,nextCacheEntries);
+      this.stageCollectionWrites('wallet_transactions',next.walletTransactions.slice(0,250) as unknown as Array<Record<string,unknown>>,writes,nextCacheEntries);
+      this.stageCollectionWrites('payment_qr',next.paymentQrHistory as unknown as Array<Record<string,unknown>>,writes,nextCacheEntries);
+    }
     this.stageCollectionWrites('seat_blocks', next.seatBlocks as unknown as Array<Record<string, unknown>>, writes, nextCacheEntries);
     this.stageCollectionWrites(
       'audit_logs',

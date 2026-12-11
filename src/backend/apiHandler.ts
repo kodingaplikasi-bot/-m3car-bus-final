@@ -149,13 +149,6 @@ function appendAudit(
   }
 }
 
-function appendWalletTx(store: StoreData, tx: WalletTransactionRecord) {
-  store.walletTransactions.unshift(tx);
-  if (store.walletTransactions.length > 400) {
-    store.walletTransactions = store.walletTransactions.slice(0, 400);
-  }
-}
-
 function generateOrderId(date: string): string {
   const compact = date.replace(/-/g, '').slice(2);
   return `ORD-${compact}-${randomHex(3).toUpperCase()}`;
@@ -791,8 +784,6 @@ export async function sweepExpiredPendingHolds(store: StoreAdapter, data: StoreD
   const expiredList = data.bookings.filter(
     (b) => beforePendingIds.has(b.id) && b.paymentStatus === 'cancelled',
   );
-  for (const b of expiredList) {
-  }
   if (expiredList.length > 0) {
     appendAudit(
       data,
@@ -1464,13 +1455,7 @@ export async function handleApiRequest(
         { // Already-used booking rejected above.
           candidate.status = 'checked_in';
           candidate.checkedInAt = new Date().toISOString();
-          appendAudit(
-            data,
-            caller.email,
-            'transaksi',
-            'CHECKIN_TIKET',
-            `Kondektur check-in kode booking ${candidate.bookingCode || candidate.id} (${candidate.passengerName}).`,
-          );
+          candidate.paymentFailureReason=undefined;
           await store.saveBookingActionState(data, {
             bookingCode:candidate.bookingCode,
             eventType: 'payment_updated',
@@ -1488,7 +1473,7 @@ export async function handleApiRequest(
 
     if(method==='DELETE' && /^\/api\/conductor\/bookings\/[^/]+$/.test(path))return jsonResponse({error:'Koreksi/pembatalan hanya oleh Admin Utama.'},403);
 
-    // 6. BOS.M3CAR.ID Endpoints (Per-Bus Wallet, Verified Topups, Deductions, Schedules, Drivers)
+    // 6. BOS endpoints: fleet, schedules, drivers and ticket revenue.
     if (method === 'GET' && path === '/api/bos/overview') {
       const requestedBossId = url.searchParams.get('bossId') ?? undefined;
       const auth = await requireBoss(request, store, env, options, requestedBossId);
@@ -1748,7 +1733,7 @@ export async function handleApiRequest(
         const email=(url.searchParams.get('email')||'').trim().toLowerCase();
         const admin=await store.getSecondaryAdmin(email);
         if(!admin?.regionSlot)return jsonResponse({error:'Daerah tidak ditemukan.'},404);
-        const data=await store.readState();
+        const data=await store.readState('archive');
         const bookings=data.bookings.filter(b=>(b.secondaryPaymentEmail||b.ownerBossEmail||'').trim().toLowerCase()===email&&(!b.regionSlot||b.regionSlot===admin.regionSlot));
         const ids=new Set(bookings.map(b=>b.id));
         const wallet=data.walletTransactions.filter(w=>w.ownerEmail.trim().toLowerCase()===email||(w.referenceId&&ids.has(w.referenceId)));
@@ -2569,6 +2554,7 @@ export async function handleApiRequest(
 
         const changes: string[] = [];
         if (target.archived) {
+          if(target.paymentStatus!=='cancelled'&&target.paymentStatus!=='failed'&&data.bookings.some(b=>b.id!==target.id&&isSeatOccupiedByBooking(b)&&b.routeId===target.routeId&&b.date===target.date&&b.departureTime===target.departureTime&&b.seatNumbers.some(n=>target.seatNumbers.includes(n))))throw new RegionQuotaError('Kursi sudah digunakan booking lain.');
           target.archived = false;
           changes.push('dipulihkan ke tampilan aktif');
         }
@@ -2902,7 +2888,7 @@ export async function handleApiRequest(
       const auth = await requireAdmin(request, env, options);
       if (!auth.ok) return auth.response;
       const overview = await store.withLock(async () => {
-        const data = await store.readState();
+        const data = await store.readState('archive');
         const id = `BKP-${Date.now().toString(36).toUpperCase()}-${randomHex(2).toUpperCase()}`;
         const meta: BackupSnapshotMeta = {
           id,

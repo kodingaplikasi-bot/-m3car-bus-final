@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { FirestoreRestStore } from './src/backend/store.ts';
 import { sha256Hex } from './src/backend/webCrypto.ts';
+import { handleApiRequest } from './src/backend/apiHandler.ts';
 const host=process.env.FIRESTORE_EMULATOR_HOST;
 if(!host||!/^127\.0\.0\.1:\d+$/.test(host))throw Error('Local emulator required; production access forbidden');
 const project='demo-m3car-bus';
@@ -37,11 +38,11 @@ try{
   const one=mk('ORD-REGION-FIRST',first,bus,1),two=mk('ORD-REGION-SECOND',second,secondBus,2);
   state.bookings.push(one,two);
   await store.saveState(state);
-  const paidState=await store.readState();
+  const paidState=await store.readState('archive');
   for(const b of paidState.bookings){b.paymentStatus='paid';b.bookingCode='CODE-'+b.id;b.qrToken=JSON.stringify({id:b.bookingCode});b.walletCredited=true;}
   paidState.walletTransactions.push({id:'LEDGER-REGION-FIRST',busId:bus.id,bossId:boss?.id||'',ownerEmail:first,type:'commission_deduction',direction:'debit',amount:10000,balanceBefore:100000,balanceAfter:90000,referenceId:one.id,description:'commission '+one.id,actor:primary,createdAt:new Date().toISOString()});
   await store.saveState(paidState);
-  const backupState=await store.readState();
+  const backupState=await store.readState('archive');
   await store.saveBackupPayload('BACKUP-REGION-TEST',JSON.stringify({meta:{recordCounts:{bookings:2}},snapshot:backupState}),backupState);
   const stale=await store.readState();
   const result=await store.purgeRegion(first,1);
@@ -65,4 +66,35 @@ try{
   assert.equal((await store.getRegionQuota(first)).remaining,0);
   assert.equal((await store.listSecondaryAdmins()).length,2);
   console.log('PASS: real Firestore emulator REST deletes, scrubbed backup and regional isolation');
+
+  // Verify actual REST writes, not just MemoryStore behavior.
+  const fresh=await store.readState();
+  const unit=fresh.buses.find(b=>b.id===secondBus.id);
+  const newTrip={...two,id:'ORD-ONEWRITE',txId:'TRX-ONEWRITE',bookingCode:'M3C-ONEWRITE-001',doorPayment:true,secondaryPaymentEmail:undefined,regionSlot:undefined,paymentHoldExpiresAt:'2099-01-01T00:00:00.000Z',paymentStatus:'pending',seatNumbers:[3]};
+  const transfer={...newTrip,id:'ORD-TRANSFER',txId:'TRX-TRANSFER',bookingCode:'M3C-ONEWRITE-002',seatNumbers:[4]};
+  const rejected={...newTrip,id:'ORD-REJECT',txId:'TRX-REJECT',bookingCode:'M3C-ONEWRITE-003',seatNumbers:[5]};
+  fresh.bookings.push(newTrip,transfer,rejected);
+  await store.saveState(fresh);
+  const previousFetch=globalThis.fetch;
+  let writes=0;let lockRequests=0;let walletRequests=0;
+  globalThis.fetch=(input,init)=>{
+    const url=typeof input==='string'?input:input.url||String(input);
+    if(url.includes('seat_locks'))lockRequests++;
+    if(/wallet_transactions|boss_topups/.test(url))walletRequests++;
+    if(url.endsWith(':commit')&&init?.body)writes+=JSON.parse(init.body).writes.length;
+    return previousFetch(input,init);
+  };
+  const authOptions={verifyCaller:async()=>({uid:primary,email:primary,emailLower:primary,emailVerified:true,isAdmin:true})};
+  const action=async(code,action,paymentMethod)=>{
+    writes=0;lockRequests=0;walletRequests=0;
+    const result=await handleApiRequest(new Request('https://bus.test/api/conductor/checkin',{method:'POST',headers:{Authorization:'Bearer test','Content-Type':'application/json'},body:JSON.stringify({code,action,paymentMethod})}),store,{},authOptions);
+    assert.equal(result.status,200,await result.text());
+    assert.equal(writes,1);assert.equal(lockRequests,0);assert.equal(walletRequests,0);
+  };
+  await action(newTrip.bookingCode,'pay','CASH');
+  await action(transfer.bookingCode,'pay','TRANSFER');
+  await action(newTrip.bookingCode,'checkin');
+  await action(rejected.bookingCode,'reject');
+  globalThis.fetch=previousFetch;
+  console.log('PASS: CASH, TRANSFER, CHECK-IN and TOLAK each write exactly one booking document; no wallet or seat-lock access');
 } finally {globalThis.fetch=nativeFetch;}
