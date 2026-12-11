@@ -868,27 +868,25 @@ export class FirestoreRestStore implements StoreAdapter {
 
   // Cron preflight: a single-field equality query uses the standard Firestore
   // index and projects only the expiry timestamp. Do not scan paid/history docs.
-  async hasExpiredPendingBookings(nowMs=Date.now()): Promise<boolean> {
-    const token=await this.getToken();
-    const res=await fetch(this.docsBaseUrl+':runQuery',{
-      method:'POST',
-      headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-      body:JSON.stringify({structuredQuery:{
-        from:[{collectionId:'bookings'}],
-        select:{fields:[{fieldPath:'paymentHoldExpiresAt'}]},
-        where:{fieldFilter:{field:{fieldPath:'paymentStatus'},op:'EQUAL',value:{stringValue:'pending'}}}
-      }})
-    });
-    if(!res.ok){
-      const error=new Error('Pemeriksaan booking pending gagal ('+res.status+').');
-      Object.assign(error,{statusCode:res.status});throw error;
-    }
-    const rows=await res.json() as {document?:FsDocument}[];
-    return rows.some(row=>{
-      const fields=fromFsFields(row.document?.fields);
-      const expires=Date.parse(String(fields.paymentHoldExpiresAt||''));
-      return Number.isFinite(expires)&&expires<=nowMs;
-    });
+  // Cursor pagination only over pending reservations, never the entire history.
+  async expiredPendingPage(nowMs=Date.now()):Promise<{codes:string[];legacy:boolean}>{
+    const token=await this.getToken();const codes:string[]=[];let cursor:string|undefined;let legacy=false;
+    do{
+      const structuredQuery:Record<string,unknown>={from:[{collectionId:'bookings'}],select:{fields:[{fieldPath:'paymentHoldExpiresAt'},{fieldPath:'bookingCode'}]},where:{fieldFilter:{field:{fieldPath:'paymentStatus'},op:'EQUAL',value:{stringValue:'pending'}}},orderBy:[{field:{fieldPath:'__name__'},direction:'ASCENDING'}],limit:20};
+      if(cursor)structuredQuery.startAt={values:[{referenceValue:cursor}],before:false};
+      const res=await fetch(this.docsBaseUrl+':runQuery',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({structuredQuery})});
+      if(!res.ok){const error=new Error('Pemeriksaan booking pending gagal ('+res.status+').');Object.assign(error,{statusCode:res.status});throw error;}
+      const rows=await res.json() as {document?:FsDocument}[];const docs=rows.flatMap(row=>row.document?[row.document]:[]);
+      for(const doc of docs){
+        const fields=fromFsFields(doc.fields),expiry=Date.parse(String(fields.paymentHoldExpiresAt||''));
+        if(!Number.isFinite(expiry)||expiry>nowMs)continue;
+        const code=String(fields.bookingCode||'').trim().toUpperCase();
+        if(/^M3C-[A-Z0-9-]{3,90}$/.test(code))codes.push(code);else legacy=true;
+      }
+      cursor=docs.length===20?docs[19].name:undefined;
+      // Limit each scheduled run to at most 20 targeted expirations.
+    }while(cursor&&codes.length<20&&!legacy);
+    return {codes:codes.slice(0,20),legacy};
   }
 
   async checkConnection(): Promise<boolean> {

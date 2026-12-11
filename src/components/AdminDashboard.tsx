@@ -224,7 +224,7 @@ export default function AdminDashboard({
             className="flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-slate-200 hover:bg-slate-700"
           >
             <RefreshCw className="h-3.5 w-3.5" />
-            <span>Segarkan Data</span>
+            <span>Muat Ringkasan</span>
           </button>
           <button
             type="button"
@@ -252,7 +252,7 @@ export default function AdminDashboard({
               onClick={() => void fetchOverview()}
               className="min-h-[36px] rounded-lg bg-slate-800 px-3 text-xs font-semibold text-slate-200"
             >
-              Segarkan
+              Muat Ringkasan
             </button>
             <button
               type="button"

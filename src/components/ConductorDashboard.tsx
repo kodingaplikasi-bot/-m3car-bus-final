@@ -370,6 +370,8 @@ export default function ConductorDashboard({
         {pageBus===(manifest?.busId||activeRoute.busId)&&nextCursor&&<button type="button" disabled={busyAction} onClick={()=>void loadPage(nextCursor)} className="rounded-xl bg-slate-800 p-3 text-white text-xs font-bold">HALAMAN BERIKUTNYA</button>}
       </section>
 
+      <button type="button" disabled={loading||busyAction} onClick={()=>void onRefresh()} className="rounded-xl bg-slate-800 px-4 py-3 text-xs font-bold text-white">{loading?'MEMUAT...':'MUAT / SEGARKAN MANIFEST KURSI'}</button>
+      {manifest&&<>
       {/* 4 KPI Summary Cards */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="rounded-xl border border-white/10 bg-[#111827] p-4">
@@ -398,6 +400,7 @@ export default function ConductorDashboard({
         </div>
       </div>
 
+      </>}
       {notice && (
         <div
           className={`rounded-xl border px-4 py-3 text-xs font-medium ${
@@ -410,6 +413,7 @@ export default function ConductorDashboard({
         </div>
       )}
 
+      {manifest&&<>
       {/* Main Split: 3D/2D Seat Inspector + Passenger Manifest */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         <div className="xl:col-span-5 space-y-4">
@@ -417,7 +421,7 @@ export default function ConductorDashboard({
             <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
               <div>
                 <h3 className="font-display text-sm font-bold text-white">
-                  Status Kursi Live ({seatCount} Kursi · {seatLayout})
+                  Status Kursi ({seatCount} Kursi · {seatLayout})
                 </h3>
                 <p className="text-[11px] text-slate-400">
                   Sentuh kursi untuk cek penumpang dan sahkan pembayaran
@@ -743,6 +747,7 @@ export default function ConductorDashboard({
         </div>
       </div>
 
+      </>}
     </div>
   );
 }

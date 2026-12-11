@@ -135,8 +135,8 @@ function AuthenticatedConductorView({
     if (!isAdmin && assignedRouteIds.length && !assignedRouteIds.includes(routeId)) {
       onRouteChange(assignedRouteIds[0]); return;
     }
-    onFetchManifest(token);
-  }, [token, routeId, date, departureTime, onFetchManifest, isAdmin, assignedRouteIds, onRouteChange]);
+    // Manual mode: manifest is loaded only through the explicit button.
+  }, [routeId, isAdmin, assignedRouteIds, onRouteChange]);
 
   return (
     <ConductorDashboard
@@ -147,7 +147,7 @@ function AuthenticatedConductorView({
       routeId={routeId}
       date={date}
       departureTime={departureTime}
-      manifest={manifest}
+      manifest={manifest?.routeId===routeId&&manifest?.date===date&&manifest?.departureTime===departureTime?manifest:null}
       publicConfig={publicConfig}
       loading={loading}
       onSwapRoute={onSwapRoute}
@@ -335,11 +335,7 @@ export default function App() {
   const handleBookingSuccess = (booking: BookingRecord) => {
     setActiveTicket(booking);
 
-    fetchSeats();
-
-    if (busRole === 'kondektur' && conductorToken) {
-      fetchManifest(conductorToken);
-    }
+    if(busRole==='penumpang')void fetchSeats();
   };
 
   return (
@@ -399,7 +395,7 @@ export default function App() {
                 className="inline-flex min-h-[36px] items-center gap-1.5 rounded-xl bg-slate-800 px-3 text-xs font-semibold text-white hover:bg-slate-700 whitespace-nowrap transition-colors disabled:opacity-50"
               >
                 <RefreshCw className="h-3.5 w-3.5 text-orange-400" />
-                <span>Segarkan</span>
+                <span>Muat Manifest</span>
               </button>
             )}
           </div>

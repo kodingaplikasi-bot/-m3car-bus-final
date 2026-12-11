@@ -1,4 +1,4 @@
-import { handleApiRequest, sweepExpiredPendingHolds } from '../../src/backend/apiHandler.ts';
+import { handleApiRequest, sweepExpiredPendingHolds, expireOneBookingCode } from '../../src/backend/apiHandler.ts';
 import {
   type AppEnv,
   getFirebaseDatabaseId,
@@ -98,7 +98,8 @@ export async function onRequest(context: CloudflareEventContext): Promise<Respon
 export async function expireBusBookings(env:AppEnv):Promise<void>{
  const store=getProductionStore(env);
  if(!store)throw Error('BUS database not configured');
- // No full-state read unless at least one pending reservation has expired.
- if(!await store.hasExpiredPendingBookings())return;
- await store.withLock(async()=>{const data=await store.readState();if(await sweepExpiredPendingHolds(store,data))await store.saveState(data,{syncMeta:{eventType:'booking_cancelled'}});});
+ const page=await store.expiredPendingPage();
+ for(const code of page.codes)await expireOneBookingCode(store,code);
+ // Preserve legacy pending reservations without a booking code.
+ if(page.legacy)await store.withLock(async()=>{const data=await store.readState();if(await sweepExpiredPendingHolds(store,data))await store.saveState(data,{syncMeta:{eventType:'booking_cancelled'}});});
 }

@@ -971,6 +971,21 @@ function sanitizeSegments(input: unknown): SegmentFareRule[] {
   return out;
 }
 
+export async function expireOneBookingCode(store:StoreAdapter,code:string):Promise<void>{
+  await store.withLock(async()=>{
+    const data=await store.readBookingActionState(code,'reject');
+    const b=data.bookings.find(x=>x.bookingCode===code&&!x.archived);
+    if(!b||b.paymentStatus!=='pending')return;
+    const expiry=Date.parse(b.paymentHoldExpiresAt||'');
+    if(!Number.isFinite(expiry)||Date.now()<expiry)return;
+    b.paymentStatus='cancelled';b.qrToken=null;b.status='booked';
+    b.paymentFailureReason='Booking hangus: batas kedatangan/pembayaran terlewati.';
+    refundCancelledCommissions(data);
+    appendAudit(data,'Sistem Otomatis','transaksi','ORDER_KADALUARSA_OTOMATIS',`Kode ${code}; kursi dilepas dan komisi dikembalikan jika ada.`);
+    await store.saveBookingActionState(data,{bookingCode:code,eventType:'booking_cancelled',routeId:b.routeId,date:b.date,departureTime:b.departureTime},'release');
+  });
+}
+
 export async function sweepExpiredPendingHolds(store: StoreAdapter, data: StoreData): Promise<boolean> {
   const beforePendingIds = new Set(
     data.bookings.filter((b) => b.paymentStatus === 'pending').map((b) => b.id),
