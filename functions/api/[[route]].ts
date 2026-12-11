@@ -98,5 +98,7 @@ export async function onRequest(context: CloudflareEventContext): Promise<Respon
 export async function expireBusBookings(env:AppEnv):Promise<void>{
  const store=getProductionStore(env);
  if(!store)throw Error('BUS database not configured');
+ // No full-state read unless at least one pending reservation has expired.
+ if(!await store.hasExpiredPendingBookings())return;
  await store.withLock(async()=>{const data=await store.readState();if(await sweepExpiredPendingHolds(store,data))await store.saveState(data,{syncMeta:{eventType:'booking_cancelled'}});});
 }

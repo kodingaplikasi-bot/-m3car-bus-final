@@ -187,15 +187,20 @@ export default function App() {
   const activeTicketPending=activeTicket?.status!=='checked_in' && (activeTicket?.paymentStatus==='pending'||activeTicket?.paymentStatus==='paid'||activeTicket?.paymentStatus==='recovered');
   useEffect(()=>{
     if(!activeTicketId||!activeTicketPending)return;
-    let alive=true;
-    const refresh=async()=>{try{
-      const r=await fetch('/api/payments/'+encodeURIComponent(activeTicketId)+'/status',{cache:'no-store'});
-      if(!r.ok)return;
-      const j=await r.json();
-      if(alive&&j.booking&&j.booking.id===activeTicketId)setActiveTicket(prev=>prev?.id===activeTicketId?j.booking:prev);
-    }catch{/* keep current booking and retry */}};
+    let alive=true, running=false, backoffUntil=0;
+    const refresh=async()=>{
+      if(!alive||running||Date.now()<backoffUntil||document.hidden)return;
+      running=true;
+      try{
+        const r=await fetch('/api/payments/'+encodeURIComponent(activeTicketId)+'/status',{cache:'no-store'});
+        if(r.status===429||r.status===503){backoffUntil=Date.now()+120000;return;}
+        if(!r.ok)return;
+        const j=await r.json();
+        if(alive&&j.booking&&j.booking.id===activeTicketId)setActiveTicket(prev=>prev?.id===activeTicketId?j.booking:prev);
+      }catch{backoffUntil=Date.now()+60000;}finally{running=false;}
+    };
     const unsub=subscribePublicSync(()=>void refresh());
-    const timer=setInterval(()=>{if(!document.hidden)void refresh();},5000);
+    const timer=setInterval(()=>{if(!document.hidden)void refresh();},60000);
     void refresh();
     return()=>{alive=false;unsub();clearInterval(timer);};
   },[activeTicketId,activeTicketPending]);
@@ -334,45 +339,32 @@ export default function App() {
 
   // Initial public config & seat availability load on BUS.M3CAR.ID
   useEffect(() => {
-    fetchPublicConfig();
-  }, [fetchPublicConfig]);
+    if(portalMode==='bus')void fetchPublicConfig();
+  }, [portalMode,fetchPublicConfig]);
 
   useEffect(() => {
-    if (portalMode === 'bus') {
-      fetchSeats();
+    if (portalMode === 'bus' && busRole==='penumpang') {
+      void fetchSeats();
     }
-  }, [portalMode, fetchSeats]);
+  }, [portalMode,busRole, fetchSeats]);
 
   // Real-time Firestore public_sync + visibility-aware polling
   // (Cloudflare Pages compatible)
   useEffect(() => {
+    if(portalMode!=='bus')return;
     const refreshLiveViews = (eventType?: string) => {
-      if (eventType === 'config_updated') {
-        void fetchPublicConfig();
-      }
-
-      if (portalMode === 'bus') {
-        void fetchSeats();
-
-        if (busRole === 'kondektur' && conductorToken) {
-          void fetchManifest(conductorToken);
-        }
-      }
+      if(document.hidden)return;
+      if (eventType === 'config_updated') void fetchPublicConfig();
+      // Manifest already includes seat counts; do not also request public seats.
+      if (busRole === 'kondektur') {
+        if(conductorToken)void fetchManifest(conductorToken);
+      } else void fetchSeats();
     };
-
     const unsubscribeSync = subscribePublicSync((eventType) => {
       refreshLiveViews(eventType);
     });
-
-    const intervalId = setInterval(() => {
-      if (document.visibilityState === 'visible' && portalMode === 'bus') {
-        void fetchSeats();
-
-        if (busRole === 'kondektur' && conductorToken) {
-          void fetchManifest(conductorToken);
-        }
-      }
-    }, 5000);
+    // Realtime is primary. Slow fallback protects free-tier reads.
+    const intervalId = setInterval(() => refreshLiveViews(), 60000);
 
     const onVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {

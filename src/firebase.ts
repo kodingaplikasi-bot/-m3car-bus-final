@@ -178,7 +178,7 @@ export function subscribePublicSync(onUpdate: (eventType?: string) => void): () 
         return;
       }
 
-      const data = snap.data() as { version?: number; eventType?: string } | undefined;
+      const data = snap.data() as { version?: number; eventType?: string; lastEvent?: string } | undefined;
       const version = typeof data?.version === 'number' ? data.version : null;
 
       if (firstSnapshot) {
@@ -191,7 +191,7 @@ export function subscribePublicSync(onUpdate: (eventType?: string) => void): () 
 
       if (version !== null && version !== lastVersion) {
         lastVersion = version;
-        onUpdate(typeof data?.eventType === 'string' ? data.eventType : undefined);
+        onUpdate(typeof data?.lastEvent === 'string' ? data.lastEvent : data?.eventType);
       }
     },
     () => {

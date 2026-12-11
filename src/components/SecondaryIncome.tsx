@@ -21,8 +21,8 @@ export default function SecondaryIncome({ token, onLogout }: { token: string; on
   }, [token]);
   useEffect(() => {
     void load();
-    const unsub = subscribePublicSync(() => void load());
-    const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 12000);
+    const unsub = subscribePublicSync(() => {if(!document.hidden)void load();});
+    const timer = setInterval(() => { if (document.visibilityState === 'visible') void load(); }, 60000);
     return () => { unsub(); clearInterval(timer); };
   }, [load]);
   const pdf = () => {

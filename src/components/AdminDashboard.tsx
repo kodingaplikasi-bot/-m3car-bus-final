@@ -141,9 +141,9 @@ export default function AdminDashboard({
   useEffect(() => {
     void fetchOverview();
     const unsubscribeSync = subscribePublicSync(() => {
-      void fetchOverview(true);
+      if (!document.hidden) void fetchOverview(true);
     });
-    const interval = window.setInterval(() => { if (!document.hidden) void fetchOverview(true); }, 10000);
+    const interval = window.setInterval(() => { if (!document.hidden) void fetchOverview(true); }, 60000);
     return () => { unsubscribeSync(); window.clearInterval(interval); };
   }, [fetchOverview]);
 

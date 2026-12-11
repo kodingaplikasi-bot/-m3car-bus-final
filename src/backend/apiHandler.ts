@@ -4501,6 +4501,9 @@ export async function handleApiRequest(
     return jsonResponse({ error: `Endpoint ${method} ${path} tidak ditemukan.` }, 404);
   } catch (err) {
     if(err instanceof RegionQuotaError)return jsonResponse({error:err.message},409);
+    if((err as {statusCode?:number})?.statusCode===429 || (err instanceof Error && /\(429\)/.test(err.message))){
+      return new Response(JSON.stringify({error:'Kuota layanan database BUS tercapai (429). Periksa Firestore Usage.'}),{status:429,headers:{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','Retry-After':'120'}});
+    }
     console.error('M3CAR API Error:', err);
     return jsonResponse(
       {

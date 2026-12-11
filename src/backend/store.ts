@@ -732,11 +732,16 @@ export class FirestoreRestStore implements StoreAdapter {
       }
       if(res.status===404)return null;
       if(res.ok)return await res.json() as FsDocument;
-      if((res.status===429||res.status>=500)&&attempt<2){
+      // Do not retry a quota-exhausted request: a daily cap cannot be fixed by
+      // immediate retries, and retry storms consume additional resources.
+      if(res.status>=500&&attempt<2){
         await res.body?.cancel().catch(()=>undefined);
         await new Promise(resolve=>setTimeout(resolve,200*(attempt+1)));continue;
       }
-      if(res.status===429)throw new Error('Batas layanan database BUS tercapai (429). Periksa kuota Firestore.');
+      if(res.status===429){
+        const error=new Error('Kuota layanan database BUS tercapai (429). Periksa Firestore Usage.');
+        Object.assign(error,{statusCode:429});throw error;
+      }
       if(res.status===401||res.status===403)throw new Error('Akses server ke database BUS ditolak ('+res.status+'). Periksa akun layanan dan izin Firestore.');
       throw new Error('Database BUS gagal dibaca ('+res.status+'). Coba lagi.');
     }
@@ -827,6 +832,31 @@ export class FirestoreRestStore implements StoreAdapter {
         fields: toFsFields({ busId, email, actor, updatedAt: now }) } },
     ], token);
     return true;
+  }
+
+  // Cron preflight: a single-field equality query uses the standard Firestore
+  // index and projects only the expiry timestamp. Do not scan paid/history docs.
+  async hasExpiredPendingBookings(nowMs=Date.now()): Promise<boolean> {
+    const token=await this.getToken();
+    const res=await fetch(this.docsBaseUrl+':runQuery',{
+      method:'POST',
+      headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+      body:JSON.stringify({structuredQuery:{
+        from:[{collectionId:'bookings'}],
+        select:{fields:[{fieldPath:'paymentHoldExpiresAt'}]},
+        where:{fieldFilter:{field:{fieldPath:'paymentStatus'},op:'EQUAL',value:{stringValue:'pending'}}}
+      }})
+    });
+    if(!res.ok){
+      const error=new Error('Pemeriksaan booking pending gagal ('+res.status+').');
+      Object.assign(error,{statusCode:res.status});throw error;
+    }
+    const rows=await res.json() as {document?:FsDocument}[];
+    return rows.some(row=>{
+      const fields=fromFsFields(row.document?.fields);
+      const expires=Date.parse(String(fields.paymentHoldExpiresAt||''));
+      return Number.isFinite(expires)&&expires<=nowMs;
+    });
   }
 
   async checkConnection(): Promise<boolean> {

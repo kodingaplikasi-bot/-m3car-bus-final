@@ -99,8 +99,8 @@ export default function BosDashboard({
   },[token]);
   useEffect(()=>{
     void loadBank();
-    const unsub=subscribePublicSync(()=>void loadBank());
-    const timer=window.setInterval(()=>{if(!document.hidden)void loadBank();},10000);
+    const unsub=subscribePublicSync(event=>{if(event==='config_updated'&&!document.hidden)void loadBank();});
+    const timer=window.setInterval(()=>{if(!document.hidden)void loadBank();},60000);
     const focus=()=>void loadBank();
     window.addEventListener('focus',focus);
     return()=>{unsub();window.clearInterval(timer);window.removeEventListener('focus',focus);};
@@ -167,9 +167,9 @@ export default function BosDashboard({
   // Real-time Firestore public_sync subscription
   useEffect(() => {
     const unsubscribe = subscribePublicSync(() => {
-      void fetchOverview(true);
+      if (!document.hidden) void fetchOverview(true);
     });
-    const interval = window.setInterval(() => { if (!document.hidden) void fetchOverview(true); }, 10000);
+    const interval = window.setInterval(() => { if (!document.hidden) void fetchOverview(true); }, 60000);
     return () => { unsubscribe(); window.clearInterval(interval); };
   }, [fetchOverview]);
 
