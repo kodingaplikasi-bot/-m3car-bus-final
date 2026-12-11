@@ -2185,8 +2185,8 @@ export async function handleApiRequest(
     }
 
     if (method === 'POST' && path === '/api/conductor/checkin') {
-      const auth = await requireConductor(request, store, env, options);
-      if (!auth.ok) return auth.response;
+      const caller=await resolveCaller(request,env,options);
+      if(!caller?.emailVerified)return jsonResponse({error:'Login Google kondektur wajib.'},401);
 
       const body = await parseJsonBody(request);
       const targetCode = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
@@ -2196,7 +2196,7 @@ export async function handleApiRequest(
       const outcome = await store.withLock<
         { ok: false; status: number; error: string } | { ok: true; booking: BookingRecord }
       >(async () => {
-        const data = await store.readState();
+        const data = await store.readBookingActionState(targetCode,action);
         const candidate = data.bookings.find(
           (b) =>
             !b.archived &&
@@ -2204,15 +2204,15 @@ export async function handleApiRequest(
         );
         if (!candidate) return { ok: false, status: 404, error: `Tiket ${targetCode} tidak ditemukan.` };
         const liveBus=data.buses.find(b=>b.id===candidate.busId);
-        if(!liveBus||!liveBus.active||(!auth.caller.isAdmin&&(liveBus.conductorEmail||'').toLowerCase()!==auth.caller.emailLower))return {ok:false,status:403,error:'Tiket bukan armada yang ditugaskan.'};
+        if(!liveBus||!liveBus.active||(!caller.isAdmin&&(liveBus.conductorEmail||'').toLowerCase()!==caller.emailLower))return {ok:false,status:403,error:'Tiket bukan armada yang ditugaskan.'};
         if(candidate.status==='checked_in')return {ok:false,status:409,error:'Kode booking sudah digunakan.'};
         if(action==='reject'){
           if(candidate.paymentStatus==='cancelled'||candidate.paymentStatus==='failed') return {ok:true,booking:candidate};
           if(candidate.paymentStatus!=='pending'||!candidate.doorPayment)return {ok:false,status:409,error:'Tiket lunas tidak boleh ditolak tanpa rekonsiliasi Admin Pusat.'};
-          markOrderUnpaidInvalid(candidate,'cancelled','Booking ditolak kondektur: penumpang tidak jadi naik.',auth.caller.email);
-          appendAudit(data,auth.caller.email,'transaksi','BOOKING_DITOLAK',`Kode ${candidate.bookingCode}; kursi ${candidate.seatNumbers.join(', ')} dilepas.`);
-          await store.releaseSeatLocks({routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime,seatNumbers:candidate.seatNumbers,orderId:candidate.id});
-          await saveWithSync(store,data,{eventType:'booking_cancelled',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime});
+          markOrderUnpaidInvalid(candidate,'cancelled','Booking ditolak kondektur: penumpang tidak jadi naik.',caller.email);
+          appendAudit(data,caller.email,'transaksi','BOOKING_DITOLAK',`Kode ${candidate.bookingCode}; kursi ${candidate.seatNumbers.join(', ')} dilepas.`);
+          refundCancelledCommissions(data);
+          await store.saveBookingActionState(data,{bookingCode:candidate.bookingCode,eventType:'booking_cancelled',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime},'release');
           return {ok:true,booking:candidate};
         }
         if(action==='pay'&&isBookingPaymentSettled(candidate))return {ok:false,status:409,error:'Tiket sudah lunas. Gunakan CHECK-IN.'};
@@ -2221,17 +2221,16 @@ export async function handleApiRequest(
           if(!candidate.paymentHoldExpiresAt||!Number.isFinite(Date.parse(candidate.paymentHoldExpiresAt))||Date.now()>=Date.parse(candidate.paymentHoldExpiresAt))return {ok:false,status:409,error:'Booking hangus; pesan ulang kursi jika tersedia.'};
           const method=body.paymentMethod;
           if(action!=='pay'||(method!=='CASH'&&method!=='TRANSFER'))return {ok:false,status:400,error:'Pilih BAYAR CASH atau BAYAR TRANSFER setelah dana diterima.'};
-          if(!auth.caller.isAdmin && (candidate.ownerBossEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Pemilik kendaraan berubah. Hubungi Admin Utama.'};
+          if(!caller.isAdmin && (candidate.ownerBossEmail||'').toLowerCase()!==(liveBus.ownerBossEmail||'').toLowerCase())return {ok:false,status:403,error:'Pemilik kendaraan berubah. Hubungi Admin Utama.'};
           if(candidate.secondaryPaymentEmail){
             const q=await store.getRegionQuota(candidate.secondaryPaymentEmail);
             if(q.remaining<candidate.seatNumbers.length||Number(q.holds[candidate.id])!==candidate.seatNumbers.length)return {ok:false,status:409,error:'Token tidak cukup. Hubungi Admin Utama.'};
           }
-          await settleOrderAsPaid(data,candidate,auth.caller.email);
-          candidate.paymentMethod=method;candidate.paymentConductorName=auth.caller.isAdmin?'Admin Utama':liveBus.conductorName||auth.caller.email;
+          await settleOrderAsPaid(data,candidate,caller.email);
+          candidate.paymentMethod=method;candidate.paymentConductorName=caller.isAdmin?'Admin Utama':liveBus.conductorName||caller.email;
           candidate.status='booked';
-          appendAudit(data,auth.caller.email,'transaksi','BAYAR_DI_PINTU',`Kode ${candidate.bookingCode}; Kenek ${candidate.paymentConductorName}; ${method}; ${candidate.paymentVerifiedAt}; ${candidate.seatNumbers.length} kursi. Menunggu CHECK-IN.`);
-          await store.markSeatLocksPaid({routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime,seatNumbers:candidate.seatNumbers,orderId:candidate.id});
-          await saveWithSync(store,data,{eventType:'payment_updated',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime});
+          appendAudit(data,caller.email,'transaksi','BAYAR_DI_PINTU',`Kode ${candidate.bookingCode}; Kenek ${candidate.paymentConductorName}; ${method}; ${candidate.paymentVerifiedAt}; ${candidate.seatNumbers.length} kursi. Menunggu CHECK-IN.`);
+          await store.saveBookingActionState(data,{bookingCode:candidate.bookingCode,eventType:'payment_updated',routeId:candidate.routeId,date:candidate.date,departureTime:candidate.departureTime},'paid');
           return {ok:true,booking:candidate};
         }
         if (!isBookingPaymentSettled(candidate)) {
@@ -2241,28 +2240,18 @@ export async function handleApiRequest(
             error: `Pembayaran pesanan ${candidate.id} berstatus ${candidate.paymentStatus.toUpperCase()}. Driver/Kondektur hanya dapat menerima pesanan yang sudah PAID dan terverifikasi.`,
           };
         }
-        if (
-          !auth.caller.isAdmin &&
-          candidate.busId &&
-          !auth.assignedBusIds.includes(candidate.busId)
-        ) {
-          return {
-            ok: false,
-            status: 403,
-            error: 'Akses ditolak. Tiket ini milik armada bus lain yang tidak ditugaskan kepada Anda.',
-          };
-        }
         { // Already-used booking rejected above.
           candidate.status = 'checked_in';
           candidate.checkedInAt = new Date().toISOString();
           appendAudit(
             data,
-            auth.caller.email,
+            caller.email,
             'transaksi',
             'CHECKIN_TIKET',
             `Kondektur check-in kode booking ${candidate.bookingCode || candidate.id} (${candidate.passengerName}).`,
           );
-          await saveWithSync(store, data, {
+          await store.saveBookingActionState(data, {
+            bookingCode:candidate.bookingCode,
             eventType: 'payment_updated',
             routeId: candidate.routeId,
             date: candidate.date,
@@ -2928,7 +2917,7 @@ export async function handleApiRequest(
       }
       if (!primary) return jsonResponse({ error: 'Kendali BUS hanya untuk Admin Utama.' }, 403);
       if (method === 'GET' && path === '/api/admin/access') {
-        const data = await store.readState();
+        const data = await store.readState('identity');
         const admins=await Promise.all((await store.listSecondaryAdmins()).map(async a=>{const q=await store.getRegionQuota(a.email);return {...a,tokens:{remaining:q.remaining,used:q.used,available:availableTokens(q)}};}));
         return jsonResponse({ primary, admins,
           buses: data.buses.map(b => ({ id: b.id, name: b.name, codeNumber: b.codeNumber, conductorEmail: b.conductorEmail || '' })) });

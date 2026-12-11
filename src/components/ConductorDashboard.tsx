@@ -103,6 +103,7 @@ export default function ConductorDashboard({
   const [busyAction,setBusyAction]=useState(false);
   const [manualCode,setManualCode]=useState('');
   const [manualBooking,setManualBooking]=useState<BookingRecord|null>(null);
+  const [localChanges,setLocalChanges]=useState<Record<string,BookingRecord>>({});
   const [pageBookings,setPageBookings]=useState<BookingRecord[]|null>(null);
   const [nextCursor,setNextCursor]=useState<string|null>(null);
   const [pageBus,setPageBus]=useState('');
@@ -139,13 +140,18 @@ export default function ConductorDashboard({
   }, [manifest, seatDefs]);
 
   const inspectedDetail = useMemo(() => {
-    return manifest?.seats.find((s) => s.seatNumber === inspectedSeat) ?? null;
-  }, [manifest, inspectedSeat]);
+    const seat=manifest?.seats.find(s=>s.seatNumber===inspectedSeat);
+    if(!seat?.booking)return seat??null;
+    const updated=localChanges[seat.booking.id];
+    if(!updated)return seat;
+    if(updated.paymentStatus==='cancelled'||updated.paymentStatus==='failed')return {...seat,status:'available' as const,booking:null};
+    return {...seat,status:updated.status,booking:updated};
+  }, [manifest, inspectedSeat,localChanges]);
 
   const inspectedDef = getSeatDefinition(inspectedSeat, seatCount, seatLayout);
 
   const filteredBookings = useMemo(() => {
-    const list = manifest?.bookings ?? [];
+    const list = (manifest?.bookings ?? []).map(b=>localChanges[b.id]||b).filter(b=>b.paymentStatus!=='cancelled'&&b.paymentStatus!=='failed');
     const q = searchTerm.trim().toLowerCase();
     if (!q) return list;
     return list.filter((b) => {
@@ -158,7 +164,7 @@ export default function ConductorDashboard({
         seatsStr.includes(q)
       );
     });
-  }, [manifest, searchTerm]);
+  }, [manifest, searchTerm,localChanges]);
 
   const handleAction = async (b:BookingRecord, action:'pay'|'checkin'|'reject', paymentMethod?:'CASH'|'TRANSFER') => {
     if(!b.bookingCode||busyAction)return;
@@ -171,6 +177,8 @@ export default function ConductorDashboard({
       if(!res.ok||!data.booking)throw Error(data.error||'Gagal memperbarui booking.');
       setNotice({type:'ok',text:(action==='pay'?'Pembayaran LUNAS. Lanjut CHECK-IN.':action==='reject'?'Booking ditolak, kursi dilepas.':'CHECK-IN berhasil.')+' '+b.passengerName});
       setManualBooking(data.booking);
+      setManualCode(data.booking.bookingCode||'');
+      setLocalChanges(prev=>({...prev,[data.booking!.id]:data.booking!}));
       setPageBookings(prev=>prev?.map(x=>x.id===data.booking!.id?data.booking!:x)??null);
     }catch(e){setNotice({type:'err',text:e instanceof Error?e.message:'Gagal menghubungi server.'});}finally{setBusyAction(false);}
   };

@@ -362,3 +362,20 @@ console.log('PASS: two seats per WhatsApp, no new regional token deduction, expi
  assert.equal((await unrestrictedCall('/api/conductor/checkin','POST',conductor,{code:j.booking.bookingCode,action:'checkin'})).status,200);
  }finally{Date.now=unow;}
  console.log('PASS: operations independent of region service, assigned fleet isolation and payment');
+
+const leanStore=new MemoryStore();const leanState=await leanStore.readState();const leanBus=leanState.buses[0],leanRoute=leanState.routes[0];
+const leanBooking={...paid,id:'ORD-LEAN-01',bookingCode:'M3C-LEAN-000001',busId:leanBus.id,routeId:leanRoute.id,ownerBossEmail:leanBus.ownerBossEmail,secondaryPaymentEmail:undefined,regionSlot:undefined,archived:false,paymentStatus:'paid' as const,status:'booked' as const,arrivalRequestedAt:undefined};
+leanState.bookings.push(leanBooking);
+for(let k=2;k<=25;k++)leanState.bookings.push({...leanBooking,id:'ORD-LEAN-'+String(k).padStart(2,'0'),bookingCode:'M3C-LEAN-'+String(k).padStart(6,'0')});
+await leanStore.saveState(leanState);
+const originalRead=leanStore.readState.bind(leanStore);leanStore.readState=async()=>{throw Error('Unexpected full read');};
+const leanCall=(path:string,method='GET',email?:string,body?:object)=>handleApiRequest(new Request('https://bus.test'+path,{method,headers:{...(email?{Authorization:'Bearer '+email}:{}),'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}),leanStore,{},options);
+assert.equal((await leanCall('/api/bookings/check-code','POST',undefined,{code:leanBooking.bookingCode})).status,200);
+assert.ok((await leanCall('/api/bookings/lookup?code='+leanBooking.bookingCode).then(r=>r.json())).bookings[0].arrivalRequestedAt);
+assert.equal((await leanCall('/api/admin/booking-detail?code='+leanBooking.bookingCode,'GET',CENTRAL_ADMIN_EMAIL)).status,200);
+assert.equal((await leanCall('/api/admin/booking-detail?code='+leanBooking.bookingCode,'GET',outsider)).status,403);
+assert.equal((await leanCall('/api/conductor/booking-detail?code='+leanBooking.bookingCode,'GET',outsider)).status,403);
+const first=await (await leanCall('/api/admin/booking-page','GET',CENTRAL_ADMIN_EMAIL)).json();assert.equal(first.bookings.length,20);assert.ok(first.nextCursor);
+const second=await (await leanCall('/api/admin/booking-page?cursor='+first.nextCursor,'GET',CENTRAL_ADMIN_EMAIL)).json();assert.equal(second.bookings.length,5);assert.equal(second.nextCursor,null);
+leanStore.readState=originalRead;
+console.log('PASS: exact booking lookup and 20-document cursor pagination without full-state reads');

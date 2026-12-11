@@ -64,6 +64,7 @@ import type {
 } from '../types/bus.ts';
 
 type AdminTab =
+  | 'codes'
   | 'overview'
   | 'routes'
   | 'buses'
@@ -84,6 +85,7 @@ interface AdminDashboardProps {
 }
 
 const NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
+  { id: 'codes', label: 'CEK KODE (Hemat)', icon: Search },
   { id: 'overview', label: 'Ringkasan', icon: LayoutDashboard },
   { id: 'routes', label: 'Manajemen Rute', icon: MapPin },
   { id: 'buses', label: 'Manajemen Bus', icon: Bus },
@@ -103,9 +105,9 @@ export default function AdminDashboard({
   onConfigMutated,
   onOpenTicket,
 }: AdminDashboardProps) {
-  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
+  const [activeTab, setActiveTab] = useState<AdminTab>('codes');
   const [overview, setOverview] = useState<AdminOverviewResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -137,9 +139,8 @@ export default function AdminDashboard({
     }
   }, [token, onLogout]);
 
-  useEffect(() => {
-    void fetchOverview();
-  }, [fetchOverview]);
+  // The manual code tab never downloads financial history.
+  useEffect(() => {if(activeTab!=='codes'&&!overview&&!loading)void fetchOverview();},[activeTab]);
 
   const runMutation = async (
     url: string,
@@ -276,9 +277,9 @@ export default function AdminDashboard({
           </div>
         )}
 
-        {!overview ? (
+        {activeTab==='codes'?<ManualAdminCodes token={token}/> : !overview ? (
           <div className="rounded-2xl border border-white/10 bg-[#111827] p-8 text-center text-sm text-slate-400">
-            Memuat data kendali ekosistem M3CAR...
+            {loading?'Memuat data kendali ekosistem M3CAR...':'Data belum dimuat. Tekan Segarkan.'}
           </div>
         ) : (
           <>
@@ -340,6 +341,30 @@ export default function AdminDashboard({
       </div>
     </div>
   );
+}
+
+function ManualAdminCodes({token}:{token:string}){
+  const [code,setCode]=useState(''),[detail,setDetail]=useState<BookingRecord|null>(null),[rows,setRows]=useState<BookingRecord[]|null>(null),[cursor,setCursor]=useState<string|null>(null),[busy,setBusy]=useState(false),[message,setMessage]=useState('');
+  const headers={Authorization:'Bearer '+token};
+  const check=async(value=code)=>{
+    const c=value.trim().toUpperCase();if(!/^M3C-[A-Z0-9-]{3,90}$/.test(c)){setMessage('Masukkan kode booking M3C-...');return;}
+    setBusy(true);setMessage('');setCode(c);setDetail(null);
+    try{const r=await fetch('/api/admin/booking-detail?code='+encodeURIComponent(c),{headers,cache:'no-store'});const j=await r.json();if(!r.ok)throw Error(j.error||'Gagal cek.');setDetail(j.booking);}
+    catch(e){setMessage(e instanceof Error?e.message:'Gagal cek.');}finally{setBusy(false);}
+  };
+  const list=async(next?:string)=>{
+    setBusy(true);setMessage('');
+    try{const r=await fetch('/api/admin/booking-page'+(next?'?cursor='+encodeURIComponent(next):''),{headers,cache:'no-store'});const j=await r.json();if(!r.ok)throw Error(j.error||'Gagal memuat daftar.');setRows(j.bookings||[]);setCursor(j.nextCursor||null);}
+    catch(e){setMessage(e instanceof Error?e.message:'Gagal memuat daftar.');}finally{setBusy(false);}
+  };
+  const status=(b:BookingRecord)=>b.status==='checked_in'?'SUDAH CHECK-IN':b.paymentStatus==='pending'?'BELUM BAYAR':b.paymentStatus==='paid'||b.paymentStatus==='recovered'?'SUDAH LUNAS':'DITOLAK / HANGUS';
+  return <section className="rounded-2xl border border-white/10 bg-[#111827] p-4 space-y-3 text-white"><h2 className="font-bold text-lg">CEK KODE BOOKING</h2><p className="text-xs text-slate-300">Mode hemat: satu kode per cek. Ringkasan keuangan hanya dimuat saat menu terkait dibuka.</p>
+  <form onSubmit={e=>{e.preventDefault();void check();}} className="flex flex-wrap gap-2"><input value={code} onChange={e=>setCode(e.target.value)} placeholder="M3C-..." className="flex-1 min-w-0 rounded-xl border border-white/15 bg-slate-900 p-3"/><button disabled={busy} className="rounded-xl bg-orange-500 px-4 py-3 text-slate-950 font-bold">CEK</button></form>
+  {detail&&<article className="rounded-xl border border-white/15 p-3 space-y-2"><strong>{detail.passengerName} · {detail.bookingCode}</strong><p>{detail.route} · {detail.date} · {detail.departureTime} WIB</p><p>Kursi {detail.seatNumbers.join(', ')} · {formatRupiah(detail.totalPrice)}</p><p className={detail.paymentStatus==='paid'||detail.paymentStatus==='recovered'?'text-emerald-400 font-bold':'text-red-400 font-bold'}>{status(detail)}</p>{detail.arrivalRequestedAt&&<p className="text-xs text-sky-300">CEK KODE diterima</p>}</article>}
+  <button type="button" disabled={busy} onClick={()=>void list()} className="rounded-xl bg-slate-800 px-4 py-3 text-xs font-bold">MUAT DAFTAR (20)</button>
+  {rows?.map(b=><button type="button" key={b.id} disabled={busy||!b.bookingCode} onClick={()=>void check(b.bookingCode||'')} className="block w-full rounded-xl border border-white/10 p-3 text-left"><p className="font-mono">{b.bookingCode||b.id}</p><p>{b.passengerName} · {b.route}</p><p className={b.paymentStatus==='paid'||b.paymentStatus==='recovered'?'text-emerald-400':'text-red-400'}>{status(b)} · {formatRupiah(b.totalPrice)}</p></button>)}
+  {cursor&&<button type="button" disabled={busy} onClick={()=>void list(cursor)} className="rounded-xl bg-slate-800 px-4 py-3 text-xs font-bold">HALAMAN BERIKUTNYA</button>}
+  {message&&<p role="alert" className="text-red-400">{message}</p>}</section>;
 }
 
 function isSettledTicket(b: BookingRecord): boolean {

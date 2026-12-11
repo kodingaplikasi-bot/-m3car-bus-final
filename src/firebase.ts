@@ -144,7 +144,7 @@ export async function testConnection(): Promise<void> {
   }
 }
 
-testConnection();
+// Connection probe is manual; avoid a database read on every page load.
 
 export function subscribeAuth(cb: (user: User | null) => void): () => void {
   if (!auth) {

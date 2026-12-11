@@ -52,6 +52,7 @@ export interface StoreData {
 }
 
 export interface SyncBroadcastMeta {
+  bookingCode?: string|null;
   eventType?: string;
   routeId?: string;
   date?: string;
@@ -128,6 +129,8 @@ export interface StoreAdapter {
   readonly mode: 'firestore' | 'memory';
   readState(scope?: 'full'|'identity'|'public'): Promise<StoreData>;
   readBookingByCode(code:string,markArrival?:boolean):Promise<BookingRecord|null>;
+  readBookingActionState(code:string,action:'pay'|'checkin'|'reject'):Promise<StoreData>;
+  saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta,seatChange?:'paid'|'release'):Promise<void>;
   readBusById(id:string):Promise<BusUnit|null>;
   readBookingPage(busId?:string,cursor?:string):Promise<{bookings:BookingRecord[];nextCursor:string|null}>;
   saveState(
@@ -475,6 +478,15 @@ export class MemoryStore implements StoreAdapter {
     if(markArrival&&canMarkArrival(b)&&!b.arrivalRequestedAt){b.arrivalRequestedAt=new Date().toISOString();this.revision++;}
     return cleanPlain(b);
   }
+  async readBookingActionState(_code:string,_action:'pay'|'checkin'|'reject'):Promise<StoreData>{return this.readState();}
+  async saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta,seatChange?:'paid'|'release'):Promise<void>{
+    const b=next.bookings.find(x=>x.bookingCode===meta.bookingCode);
+    if(seatChange&&b){
+      const p={routeId:b.routeId,date:b.date,departureTime:b.departureTime,seatNumbers:b.seatNumbers,orderId:b.id};
+      if(seatChange==='paid')await this.markSeatLocksPaid(p);else await this.releaseSeatLocks(p);
+    }
+    await this.saveState(next,{syncMeta:meta});
+  }
   async readBusById(id:string):Promise<BusUnit|null>{const b=this.data.buses.find(x=>x.id===id);return b?cleanPlain(b):null;}
   async readBookingPage(busId?:string,cursor?:string){
     const page=this.data.bookings.filter(b=>(!busId||b.busId===busId)&&(!cursor||b.id>cursor)).sort((a,b)=>a.id.localeCompare(b.id)).slice(0,20);
@@ -702,6 +714,7 @@ export class FirestoreRestStore implements StoreAdapter {
   private lastKnownDocs = new Map<string, string>();
   private bookingBaselines = new WeakMap<StoreData, Map<string, BookingRecord>>();
   private stateFences = new WeakMap<StoreData,FsDocument|null>();
+  private bookingActionScopes=new WeakMap<StoreData,{booking:FsDocument;bus:FsDocument|null;boss:FsDocument|null;fence:FsDocument|null}>();
   private syncVersionCounter = 0;
 
   constructor(env: AppEnv) {
@@ -839,6 +852,7 @@ export class FirestoreRestStore implements StoreAdapter {
   }
   async assignConductor(busId: string, email: string, actor: string): Promise<boolean> {
     const token = await this.getToken();
+    const fence=await this.readVersioned('bus_state_fence','global',token);
     const existing = await this.getDoc('buses', busId, token);
     if (!existing) return false;
     const now = new Date().toISOString();
@@ -847,6 +861,7 @@ export class FirestoreRestStore implements StoreAdapter {
         updateMask: { fieldPaths: ['conductorEmail'] }, currentDocument: { exists: true } },
       { update: { name: this.docResourceName('bus_access_audit', randomHex(16)),
         fields: toFsFields({ busId, email, actor, updatedAt: now }) } },
+      this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},fence),
     ], token);
     return true;
   }
@@ -969,12 +984,16 @@ export class FirestoreRestStore implements StoreAdapter {
   }
 
   // Old bookings use ORD document IDs. Exact indexed lookup avoids migration.
-  async readBookingByCode(code:string,markArrival=false):Promise<BookingRecord|null>{
-    const token=await this.getToken();
+  private async findBookingDocument(code:string,token:string):Promise<FsDocument|null>{
     const res=await fetch(this.docsBaseUrl+':runQuery',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({structuredQuery:{from:[{collectionId:'bookings'}],where:{fieldFilter:{field:{fieldPath:'bookingCode'},op:'EQUAL',value:{stringValue:code}}},limit:1}})});
     if(!res.ok){const err=new Error('Pencarian kode booking gagal ('+res.status+').');Object.assign(err,{statusCode:res.status});throw err;}
     const rows=await res.json() as {document?:FsDocument}[];
     const d=rows.find(row=>row.document)?.document;
+    return d?.name&&d.updateTime?d:null;
+  }
+  async readBookingByCode(code:string,markArrival=false):Promise<BookingRecord|null>{
+    const token=await this.getToken();
+    const d=await this.findBookingDocument(code,token);
     if(!d?.name||!d.updateTime)return null;
     const b=fromFsFields(d.fields) as unknown as BookingRecord;
     if(b.archived||b.bookingCode?.toUpperCase()!==code)return null;
@@ -989,6 +1008,74 @@ export class FirestoreRestStore implements StoreAdapter {
       this.lastKnownDocs.delete('bookings/'+b.id);
     }
     return b;
+  }
+  // Financial action state: load only the target booking, current armada and
+  // original commission owner (for refunds). Legacy token bookings retain
+  // their established settlement path until they are completed.
+  async readBookingActionState(code:string,action:'pay'|'checkin'|'reject'):Promise<StoreData>{
+    const token=await this.getToken();
+    const fence=await this.readVersioned('bus_state_fence','global',token);
+    const document=await this.findBookingDocument(code,token);
+    const b=document?fromFsFields(document.fields) as unknown as BookingRecord:null;
+    const state=createCleanBootstrapStore();
+    state.bookings=[];state.buses=[];state.bosses=[];state.routes=[];state.drivers=[];
+    state.bossTopups=[];state.walletTransactions=[];state.paymentQrHistory=[];state.seatBlocks=[];state.auditLogs=[];state.backups=[];
+    if(!document||!b||b.archived||b.bookingCode?.toUpperCase()!==code)return state;
+    if(!b.doorPayment||!b.commissionDebit||b.secondaryPaymentEmail)return this.readState();
+    const bus=b.busId?await this.readVersioned('buses',b.busId,token):null;
+    const boss=action==='reject'&&b.commissionDebit.bossId?await this.readVersioned('bosses',b.commissionDebit.bossId,token):null;
+    state.bookings=[b];
+    if(bus)state.buses=[fromFsFields(bus.fields) as unknown as BusUnit];
+    if(boss)state.bosses=[fromFsFields(boss.fields) as unknown as BossAccount];
+    this.bookingActionScopes.set(state,{booking:document,bus,boss,fence});
+    return state;
+  }
+  async saveBookingActionState(next:StoreData,meta:SyncBroadcastMeta,seatChange?:'paid'|'release'):Promise<void>{
+    const scope=this.bookingActionScopes.get(next);
+    const b=next.bookings.find(x=>x.bookingCode===meta.bookingCode);
+    if(!b)throw new RegionQuotaError('Booking tidak ditemukan.');
+    if(!scope){
+      const params={routeId:b.routeId,date:b.date,departureTime:b.departureTime,seatNumbers:b.seatNumbers,orderId:b.id};
+      if(seatChange==='paid')await this.markSeatLocksPaid(params);
+      if(seatChange==='release')await this.releaseSeatLocks(params);
+      return this.saveState(next,{syncMeta:meta});
+    }
+    const token=await this.getToken();
+    if(!scope.booking.name||!scope.booking.updateTime||next.bookings.length!==1)throw new RegionQuotaError('Snapshot booking tidak valid.');
+    const writes:Array<Record<string,unknown>>=[
+      {update:{name:scope.booking.name,fields:toFsFields(cleanPlain(b) as unknown as Record<string,unknown>)},currentDocument:{updateTime:scope.booking.updateTime}}
+    ];
+    // Only change wallets on refund; preserve all other fleet and owner fields.
+    for(const [old,record] of [[scope.bus,next.buses[0]],[scope.boss,next.bosses[0]]] as const){
+      if(old?.name&&old.updateTime&&record&&Number(fromFsFields(old.fields).walletBalance??0)!==Number(record.walletBalance??0)){
+        writes.push({update:{name:old.name,fields:toFsFields({walletBalance:record.walletBalance??0})},updateMask:{fieldPaths:['walletBalance']},currentDocument:{updateTime:old.updateTime}});
+      }
+    }
+    for(const tx of next.walletTransactions)writes.push(this.versionedWrite('wallet_transactions',tx.id,cleanPlain(tx) as unknown as Record<string,unknown>,null));
+    for(const log of next.auditLogs)writes.push(this.versionedWrite('audit_logs',log.id,cleanPlain(log) as unknown as Record<string,unknown>,null));
+    if(seatChange){
+      for(const seat of b.seatNumbers){
+        const id=this.seatLockDocId(b.routeId,b.date,b.departureTime,seat);
+        const old=await this.readVersioned('seat_locks',id,token);
+        if(!old||fromFsFields(old.fields).orderId!==b.id){
+          if(seatChange==='paid')throw new RegionQuotaError('Kunci kursi tidak tersedia. Segarkan booking sebelum menerima pembayaran.');
+          continue;
+        }
+        if(seatChange==='paid'){
+          writes.push(this.versionedWrite('seat_locks',id,{...fromFsFields(old.fields),status:'paid',holdExpiresAt:'2099-12-31T23:59:59.000Z',updatedAt:new Date().toISOString()},old));
+        }else if(old.updateTime){
+          writes.push({delete:this.docResourceName('seat_locks',id),currentDocument:{updateTime:old.updateTime}});
+        }
+      }
+    }
+    // One atomic commit: one booking write, plus only necessary locks/ledger/
+    // wallets/audit. Fence protects against other Workers' full-state writes.
+    writes.push(this.versionedWrite('bus_state_fence','global',{revision:randomHex(16)},scope.fence));
+    await this.commitWrites(writes,token);
+    this.bookingActionScopes.delete(next);
+    this.lastKnownDocs.delete('bookings/'+b.id);
+    if(b.busId)this.lastKnownDocs.delete('buses/'+b.busId);
+    if(b.commissionDebit?.bossId)this.lastKnownDocs.delete('bosses/'+b.commissionDebit.bossId);
   }
   async readBusById(id:string):Promise<BusUnit|null>{
     return await this.getDoc('buses',id,await this.getToken()) as unknown as BusUnit|null;
@@ -1156,8 +1243,10 @@ export class FirestoreRestStore implements StoreAdapter {
     if(!this.stateFences.has(next))throw new RegionQuotaError('Snapshot tidak sah; muat ulang.');
     const fence=this.stateFences.get(next)??null;
     const baseline=this.bookingBaselines.get(next) ?? new Map<string,BookingRecord>();
-    const purged=await this.getPurgedIdentifiers();
-    for(const b of next.bookings)if(!baseline.has(b.id)&&(await Promise.all(bookingIdentifiers(b).map(k=>sha256Hex(k)))).some(k=>purged.has(k)))throw new RegionQuotaError('Transaksi yang dihapus tidak dapat dipulihkan.');
+    if(next.bookings.some(b=>!baseline.has(b.id))){
+      const purged=await this.getPurgedIdentifiers();
+      for(const b of next.bookings)if(!baseline.has(b.id)&&(await Promise.all(bookingIdentifiers(b).map(k=>sha256Hex(k)))).some(k=>purged.has(k)))throw new RegionQuotaError('Transaksi yang dihapus tidak dapat dipulihkan.');
+    }
     const quotaUpdates=new Map<string,{id:string,old:FsDocument|null,q:RegionQuota}>();
     for(const b of next.bookings){
       if(!b.secondaryPaymentEmail)continue;
