@@ -654,6 +654,22 @@ function buildAdminOverview(store: StoreData, env: AppEnv): AdminOverviewRespons
   };
 }
 
+// Historical rows are removable independently of live reservations/seat allocation.
+function isBookingHistory(b:BookingRecord,today:string):boolean {
+  return b.archived===true || b.paymentStatus==='failed' || b.paymentStatus==='cancelled' ||
+    (/^\d{4}-\d{2}-\d{2}$/.test(b.date||'') && b.date<today);
+}
+function isOwnedBooking(b:BookingRecord,data:StoreData,boss:BossAccount):boolean {
+  const owner=boss.ownerEmail.trim().toLowerCase();
+  const recorded=b.ownerBossEmail?.trim().toLowerCase();
+  // Prefer the immutable booking owner over the bus's current assignment.
+  if(recorded)return recorded===owner;
+  const busId=b.busId||data.routes.find(r=>r.id===b.routeId)?.busId;
+  return data.buses.some(bus=>bus.id===busId &&
+    (bus.ownerBossEmail?.trim().toLowerCase()===owner ||
+      (!bus.ownerBossEmail && bus.ownerBossId===boss.id)));
+}
+
 function buildBosOverview(store: StoreData, boss: BossAccount, env: AppEnv): BosOverviewResponse {
   const ownedBuses = store.buses.filter(
     (b) =>
@@ -669,8 +685,7 @@ function buildBosOverview(store: StoreData, boss: BossAccount, env: AppEnv): Bos
           (bk) =>
             !bk.archived &&
             (isBookingPaymentSettled(bk) || bk.doorPayment === true) &&
-            bk.busId &&
-            ownedBusIds.has(bk.busId),
+            isOwnedBooking(bk,store,boss),
         )
         .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
     : [];
@@ -679,8 +694,7 @@ function buildBosOverview(store: StoreData, boss: BossAccount, env: AppEnv): Bos
     (bk) =>
       !bk.archived &&
       isBookingPaymentSettled(bk) &&
-      bk.busId &&
-      ownedBusIds.has(bk.busId),
+      isOwnedBooking(bk,store,boss),
   );
 
   const ownedDrivers = store.drivers.filter(
@@ -1472,6 +1486,28 @@ export async function handleApiRequest(
     }
 
     if(method==='DELETE' && /^\/api\/conductor\/bookings\/[^/]+$/.test(path))return jsonResponse({error:'Koreksi/pembatalan hanya oleh Admin Utama.'},403);
+
+    // Clear BUS transaction history directly, with no password, code, regional
+    // registration, or extra confirmation. Ownership always comes from the session.
+    if(method==='DELETE'&&(path==='/api/admin/history'||path==='/api/bos/history')){
+      const caller=await resolveCaller(request,env,options);
+      if(!caller?.emailVerified)return jsonResponse({error:'Login Google terverifikasi wajib.'},401);
+      const central=path==='/api/admin/history';
+      if(central&&(!caller.isAdmin||caller.emailLower!==CENTRAL_ADMIN_EMAIL.toLowerCase()))return jsonResponse({error:'Hanya Admin Pusat.'},403);
+      return await store.withLock(async()=>{
+        const snapshot=await store.readState();
+        const boss=central?undefined:snapshot.bosses.find(b=>b.active&&b.ownerEmail.trim().toLowerCase()===caller.emailLower);
+        if(!central&&!boss)return jsonResponse({error:'Akun Bos armada tidak terdaftar.'},403);
+        const today=getLocalTodayDate();
+        const ids=snapshot.bookings.filter(b=>isBookingHistory(b,today)&&(central||isOwnedBooking(b,snapshot,boss!))).map(b=>b.id);
+        const deletedCount=await store.deleteBookingHistory(snapshot,ids);
+        const fresh=await store.readState();
+        if(central)return jsonResponse({...buildAdminOverview(fresh,env),deletedCount});
+        const currentBoss=fresh.bosses.find(b=>b.id===boss!.id&&b.active&&b.ownerEmail.trim().toLowerCase()===caller.emailLower);
+        if(!currentBoss)return jsonResponse({error:'Akun Bos armada tidak aktif.'},403);
+        return jsonResponse({...buildBosOverview(fresh,currentBoss,env),deletedCount});
+      });
+    }
 
     // 6. BOS endpoints: fleet, schedules, drivers and ticket revenue.
     if (method === 'GET' && path === '/api/bos/overview') {

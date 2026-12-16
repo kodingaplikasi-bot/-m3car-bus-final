@@ -100,6 +100,7 @@ export interface PurgeResult { bookings:number; ledger:number; topups:number; ba
 export interface StoreAdapter {
   purgeRegion(email:string,slot:number):Promise<PurgeResult>;
   getPurgedIdentifiers():Promise<Set<string>>;
+  deleteBookingHistory(snapshot:StoreData,ids:string[]):Promise<number>;
   getRegionQuota(email: string): Promise<RegionQuota>;
   addRegionTokens(email: string, amount: number, requestId: string, actor: string): Promise<void>;
   getSecondaryAdmin(email: string): Promise<SecondaryAdmin | null>;
@@ -377,6 +378,17 @@ export class MemoryStore implements StoreAdapter {
   private revision = 0;
   private stateRevisions = new WeakMap<StoreData,number>();
   async getPurgedIdentifiers(){return new Set(this.purgedIdentifiers);}
+  async deleteBookingHistory(snapshot:StoreData,ids:string[]):Promise<number>{
+    if(this.stateRevisions.get(snapshot)!==this.revision)throw new RegionQuotaError('Data berubah; muat ulang dan coba lagi.');
+    const selected=new Set(ids),target=this.data.bookings.filter(b=>selected.has(b.id));
+    if(!target.length)return 0;
+    const hashes=await Promise.all(target.flatMap(bookingIdentifiers).map(sha256Hex));
+    this.data.bookings=this.data.bookings.filter(b=>!selected.has(b.id));
+    for(const hash of hashes)this.purgedIdentifiers.add(hash);
+    this.revision++;
+    for(const listener of this.syncListeners){try{listener({eventType:'history_deleted'});}catch{/* ignore listener errors */}}
+    return target.length;
+  }
   async purgeRegion(email:string,slot:number):Promise<PurgeResult>{
     const next=cleanPlain(this.data);
     const plan=planRegionPurge(next,email,slot);
@@ -707,6 +719,38 @@ export class FirestoreRestStore implements StoreAdapter {
   async getPurgedIdentifiers():Promise<Set<string>>{
     const rows=await this.listCollection('bus_purge_markers',await this.getToken());
     return new Set(rows.flatMap(r=>Array.isArray(r.identifiers)?r.identifiers.filter((h):h is string=>typeof h==='string'):[]));
+  }
+  // Delete only snapshot-selected bookings. Each bounded atomic commit writes
+  // tombstones and uses document versions to reject a concurrent payment/edit.
+  async deleteBookingHistory(snapshot:StoreData,ids:string[]):Promise<number>{
+    if(!this.stateFences.has(snapshot))throw new RegionQuotaError('Snapshot tidak sah; muat ulang.');
+    const selected=new Set(ids),target=snapshot.bookings.filter(b=>selected.has(b.id));
+    if(!target.length)return 0;
+    const versions=this.bookingVersions.get(snapshot);
+    let fence=this.stateFences.get(snapshot)??null;
+    const token=await this.getToken();
+    let deleted=0;
+    for(let i=0;i<target.length;i+=180){
+      const batch=target.slice(i,i+180);
+      const identifiers=[...new Set(await Promise.all(batch.flatMap(bookingIdentifiers).map(sha256Hex)))];
+      const writes:Array<Record<string,unknown>>=batch.map(b=>{
+        const version=versions?.get(b.id);
+        if(!version?.name||!version.updateTime)throw new RegionQuotaError('Versi booking tidak tersedia; muat ulang.');
+        return {delete:version.name,currentDocument:{updateTime:version.updateTime}};
+      });
+      const revision=randomHex(16);
+      writes.push(this.versionedWrite('bus_purge_markers','history-'+randomHex(16),{identifiers,deletedAt:new Date().toISOString()},null));
+      writes.push(this.versionedWrite('bus_state_fence','global',{revision},fence));
+      writes.push({update:{name:this.docResourceName('public_sync','state'),fields:toFsFields({id:'state',version:Date.now(),lastEvent:'history_deleted',updatedAt:new Date().toISOString()})}});
+      await this.commitWrites(writes,token);
+      deleted+=batch.length;
+      for(const b of batch)this.lastKnownDocs.delete('bookings/'+b.id);
+      if(i+180<target.length){
+        fence=await this.readVersioned('bus_state_fence','global',token);
+        if(fromFsFields(fence?.fields).revision!==revision)throw new RegionQuotaError('Sebagian riwayat telah dihapus. Data berubah; tekan Hapus Semua Riwayat lagi.');
+      }
+    }
+    return deleted;
   }
   async purgeRegion(email:string,slot:number):Promise<PurgeResult>{
     const token=await this.getToken(),id=await sha256Hex(email);
