@@ -158,13 +158,14 @@ export default function AdminDashboard({
         onLogout();
         return null;
       }
-      const data = (await res.json()) as AdminOverviewResponse & { error?: string };
+      const data = (await res.json()) as AdminOverviewResponse & { error?: string; deletedCount?: number };
       if (!res.ok) {
         setToast({ type: 'err', text: data.error || 'Perubahan gagal disimpan.' });
+        if(url==='/api/admin/history')await fetchOverview(true);
         return null;
       }
       setOverview(data);
-      setToast({ type: 'ok', text: successText });
+      setToast({ type: 'ok', text: typeof data.deletedCount==='number' ? `${data.deletedCount} riwayat transaksi dihapus. Tiket aktif tetap tersedia.` : successText });
       onConfigMutated();
       return data;
     } catch {
@@ -2474,9 +2475,18 @@ function TransactionsRecoverySection({
               Pemeriksaan Pembayaran, Kode Booking & Pemulihan Transaksi
             </h2>
             <p className="text-xs text-slate-400">
-              Verifikasi bukti pembayaran, pantau status PAID/PENDING/FAILED, dan terbitkan atau pulihkan kode booking secara aman.
+              Kelola transaksi. Hapus semua riwayat secara permanen; tiket aktif hari ini dan berikutnya tidak ikut dihapus.
             </p>
           </div>
+          <button
+            type="button"
+            disabled={busy || resyncing}
+            onClick={() => void onMutate('/api/admin/history','DELETE',undefined,'Penghapusan semua riwayat transaksi selesai. Tiket aktif tetap tersedia.')}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-600 px-3.5 text-xs font-bold text-white hover:bg-red-500 disabled:opacity-60"
+          >
+            <Trash2 className="h-4 w-4" />
+            Hapus Semua Riwayat
+          </button>
           <button
             type="button"
             disabled={resyncing || busy}

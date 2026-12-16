@@ -339,3 +339,45 @@ const first=await (await leanCall('/api/admin/booking-page','GET',CENTRAL_ADMIN_
 const second=await (await leanCall('/api/admin/booking-page?cursor='+first.nextCursor,'GET',CENTRAL_ADMIN_EMAIL)).json();assert.equal(second.bookings.length,5);assert.equal(second.nextCursor,null);
 leanStore.readState=originalRead;
 console.log('PASS: exact booking lookup and 20-document cursor pagination without full-state reads');
+
+ 
+// History deletion requires only the signed-in role; not a confirmation or PIN.
+const historyStore=new MemoryStore();
+const hs=await historyStore.readState();
+const hboss=hs.bosses[0],hbus=hs.buses[0],hr=hs.routes[0];
+hboss.ownerEmail=secondary;hboss.active=true;hbus.ownerBossEmail=secondary;hbus.ownerBossId=hboss.id;
+const otherBoss={...hboss,id:'BOSS-HISTORY-OTHER',ownerEmail:outsider,active:true};
+const otherBus={...hbus,id:'BUS-HISTORY-OTHER',ownerBossId:otherBoss.id,ownerBossEmail:outsider};
+hs.bosses.push(otherBoss);hs.buses.push(otherBus);
+const hf=(n:string,date:string,owner:string,busId:string,paymentStatus:'paid'|'cancelled'='paid')=>({
+  ...leanBooking,id:'ORD-HIST-'+n,txId:'TRX-HIST-'+n,bookingCode:'M3C-HIST-'+n,routeId:hr.id,ownerBossEmail:owner,busId,date,paymentStatus,
+});
+const ownOld=hf('001','2000-01-01',secondary,hbus.id);
+const ownCancelled=hf('002','2099-01-01',secondary,hbus.id,'cancelled');
+const otherOld=hf('003','2000-01-01',outsider,otherBus.id);
+const reassigned=hf('004','2000-01-01',outsider,hbus.id);
+const active=hf('005','2099-01-01',secondary,hbus.id);
+hs.bookings.push(ownOld,ownCancelled,otherOld,reassigned,active);
+await historyStore.saveState(hs);
+const historyCall=(path:string,method:string,email?:string,body?:object)=>handleApiRequest(new Request('https://bus.test'+path,{method,headers:{...(email?{Authorization:'Bearer '+email}:{}),'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined}),historyStore,{},options);
+assert.equal((await historyCall('/api/admin/history','DELETE')).status,401);
+assert.equal((await historyCall('/api/admin/history','DELETE',secondary)).status,403);
+assert.equal((await historyCall('/api/bos/history','DELETE',conductor)).status,403);
+const ownDelete=await historyCall('/api/bos/history','DELETE',secondary,{bossId:otherBoss.id});
+assert.equal(ownDelete.status,200,await ownDelete.clone().text());
+assert.equal((await ownDelete.json()).deletedCount,2);
+assert.deepEqual((await historyStore.readState()).bookings.map(b=>b.id),[otherOld.id,reassigned.id,active.id]);
+const cleanedView=await (await historyCall('/api/bos/overview','GET',secondary)).json();
+assert.deepEqual(cleanedView.bookings.map((b:any)=>b.id),[active.id]);
+const centerDelete=await historyCall('/api/admin/history','DELETE',CENTRAL_ADMIN_EMAIL);
+assert.equal(centerDelete.status,200,await centerDelete.clone().text());
+assert.equal((await centerDelete.json()).deletedCount,2);
+assert.deepEqual((await historyStore.readState()).bookings.map(b=>b.id),[active.id]);
+assert.equal((await historyCall('/api/bookings/lookup?code='+ownOld.bookingCode,'GET').then(r=>r.json())).bookings.length,0);
+assert.equal((await historyCall('/api/bookings/lookup?code='+active.bookingCode,'GET').then(r=>r.json())).bookings.length,1);
+const resyncDeleted=await historyCall('/api/admin/transactions/resync','POST',CENTRAL_ADMIN_EMAIL,{firestoreBookings:[ownOld,otherOld]});
+assert.equal(resyncDeleted.status,200);assert.equal((await resyncDeleted.json()).restoredCount,0);
+assert.equal((await historyCall('/api/admin/history','DELETE',CENTRAL_ADMIN_EMAIL).then(r=>r.json())).deletedCount,0);
+assert.deepEqual((await historyStore.readState()).buses,hs.buses);
+assert.deepEqual((await historyStore.readState()).bosses,hs.bosses);
+console.log('PASS: one-click history deletion, ownership isolation, live tickets preserved and no resurrection');

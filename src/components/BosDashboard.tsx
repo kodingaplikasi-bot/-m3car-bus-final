@@ -225,6 +225,25 @@ export default function BosDashboard({
     }
   };
 
+  const handleClearHistory = async () => {
+    setBusy(true);
+    setToast(null);
+    try {
+      const res=await fetch('/api/bos/history',{method:'DELETE',headers:{Authorization:`Bearer ${token}`}});
+      const json=await res.json() as BosOverviewResponse & {error?:string;deletedCount?:number};
+      if(!res.ok){
+        setToast({type:'err',text:json.error||'Gagal menghapus riwayat.'});
+        await fetchOverview(true);
+        return;
+      }
+      setData(json);
+      setToast({type:'ok',text:`${json.deletedCount??0} riwayat transaksi dihapus. Tiket aktif tetap tersedia.`});
+    }catch{
+      setToast({type:'err',text:'Gagal menghubungi server. Muat ulang dan coba lagi.'});
+      await fetchOverview(true);
+    }finally{setBusy(false);}
+  };
+
   const handleDownloadPdf = () => {
     if (!data) return;
     const filename = downloadBosFinancialPdf(data, { period: pdfPeriod, referenceDate: pdfDate });
@@ -544,13 +563,19 @@ export default function BosDashboard({
 
               {/* Owned Bus Transactions */}
               <div className="rounded-2xl border border-white/10 bg-[#111827] overflow-hidden">
-                <div className="border-b border-white/10 px-4 py-3">
-                  <h2 className="font-display text-sm font-bold text-white">
-                    Transaksi Tiket Armada Anda ({data.bookings.length})
-                  </h2>
-                  <p className="text-xs text-slate-400">
-                    Booking belum bayar, lunas dan hangus untuk armada milik Anda sendiri. Pendapatan hanya dari tiket lunas.
-                  </p>
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 px-4 py-3">
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-white">
+                      Transaksi Tiket Armada Anda ({data.bookings.length})
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Hapus riwayat armada sendiri. Tiket aktif hari ini dan berikutnya tetap tersedia.
+                    </p>
+                  </div>
+                  <button type="button" disabled={busy||loading} onClick={()=>void handleClearHistory()}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-red-600 px-3 text-xs font-bold text-white hover:bg-red-500 disabled:opacity-60">
+                    <Trash2 className="h-4 w-4"/> Hapus Semua Riwayat
+                  </button>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">

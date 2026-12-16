@@ -97,4 +97,26 @@ try{
   await action(rejected.bookingCode,'reject');
   globalThis.fetch=previousFetch;
   console.log('PASS: CASH, TRANSFER, CHECK-IN and TOLAK each write exactly one booking document; no wallet or seat-lock access');
+  // The history button uses the real database delete operation, not just UI filtering.
+  const history=await store.readState();
+  const archived={...two,id:'ORD-HISTORY-OLD',txId:'TRX-HISTORY-OLD',bookingCode:'M3C-HISTORY-OLD',date:'2000-01-01',secondaryPaymentEmail:undefined,regionSlot:undefined,paymentStatus:'paid',ownerBossEmail:second};
+  const foreign={...archived,id:'ORD-HISTORY-FOREIGN',txId:'TRX-HISTORY-FOREIGN',bookingCode:'M3C-HISTORY-FOREIGN',ownerBossEmail:first};
+  const live={...archived,id:'ORD-HISTORY-LIVE',txId:'TRX-HISTORY-LIVE',bookingCode:'M3C-HISTORY-LIVE',date:'2099-01-01'};
+  history.bookings.push(archived,foreign,live);
+  await store.saveState(history);
+  const staleHistory=await store.readState();
+  const ownerAuth={verifyCaller:async()=>({uid:second,email:second,emailLower:second,emailVerified:true,isAdmin:false})};
+  const remove=await handleApiRequest(new Request('https://bus.test/api/bos/history',{method:'DELETE',headers:{Authorization:'Bearer test'}}),store,{},ownerAuth);
+  assert.equal(remove.status,200,await remove.clone().text());
+  assert.equal((await doc('bookings/'+archived.id)).status,404);
+  assert.equal((await doc('bookings/'+foreign.id)).status,200);
+  assert.equal((await doc('bookings/'+live.id)).status,200);
+  assert.ok((await store.getPurgedIdentifiers()).has(await sha256Hex(archived.bookingCode)));
+  await assert.rejects(store.saveState(staleHistory));
+  const centralRemove=await handleApiRequest(new Request('https://bus.test/api/admin/history',{method:'DELETE',headers:{Authorization:'Bearer test'}}),store,{},authOptions);
+  assert.equal(centralRemove.status,200,await centralRemove.clone().text());
+  assert.equal((await doc('bookings/'+foreign.id)).status,404);
+  assert.equal((await doc('bookings/'+live.id)).status,200);
+  console.log('PASS: history records permanently deleted through authorized REST API; active tickets stay');
+
 } finally {globalThis.fetch=nativeFetch;}
